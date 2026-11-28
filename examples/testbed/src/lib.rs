@@ -156,12 +156,11 @@ impl Game {
                 }
             }
 
-            // const IMAGE_BYTES: &[u8] = include_bytes!("../../../assets/debug_body.png");
-            const IMAGE_BYTES: &[u8] = include_bytes!("../../../assets/noita/brewing_stand.png");
-            let _ = simulation.add_rigidbody(
-                IMAGE_BYTES,
-                shader_types::Cell::new(shader_types::MaterialName::Rock, Vec2::ZERO, Vec4::ONE),
-            );
+            // const IMAGE_BYTES: &[u8] = include_bytes!("../../../assets/noita/brewing_stand.png");
+            // let _ = simulation.add_rigidbody(
+            //     IMAGE_BYTES,
+            //     shader_types::Cell::new(shader_types::MaterialName::Rock, Vec2::ZERO, Vec4::ONE),
+            // );
         }
     }
 

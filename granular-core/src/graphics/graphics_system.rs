@@ -32,6 +32,7 @@ pub mod events {
     pub struct GameResolutionChanged {}
 
     pub struct RunSimulation {}
+    pub struct FinishSimulation {}
     pub struct AfterSimulation {}
     pub struct RecordGameRenderingCommands {}
     /// Event for internal renderers to dispatch commands to for ex. the BatchRenderer
@@ -532,6 +533,8 @@ impl GraphicsSystem {
         }
         self.ctx
             .raise_event(geese::notify::flush().with(events::RunSimulation {}));
+        self.ctx
+            .raise_event(geese::notify::flush().with(events::FinishSimulation {}));
         self.ctx
             .raise_event(geese::notify::flush().with(events::AfterSimulation {}));
     }

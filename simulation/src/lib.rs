@@ -293,14 +293,13 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> Simulation<N, M, C> {
             let mut future_exec = self.ctx.get_mut::<FutureExecutor>();
             let staging = self.collision_readback_buffer.clone();
             let rbs_snapshot = self.rbs.clone();
+            let (tx, rx) = futures_channel::oneshot::channel();
+            staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = tx.send(result);
+                });
             future_exec.spawn(async move {
-                let (tx, rx) = futures_channel::oneshot::channel();
-                staging
-                    .slice(..)
-                    .map_async(wgpu::MapMode::Read, move |result| {
-                        let _ = tx.send(result);
-                    });
-
                 let result = rx.await.expect("Mapping callback dropped");
                 CollisionReadback {
                     result,
@@ -312,6 +311,13 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> Simulation<N, M, C> {
         }
 
         self.num_times_stepped += 1;
+    }
+
+    fn after_update(&mut self, _: &granular_core::graphics::events::FinishSimulation) {
+        if self.collision_readback_running {
+            self.collision_readback_buffer.unmap();
+            self.collision_readback_running = false;
+        }
     }
 
     fn on_game_render(&mut self, _: &graphics::events::RecordGameRenderingCommands) {
@@ -406,6 +412,133 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> Simulation<N, M, C> {
             );
             renderer.mark_quad_texture_dirty(self.debug_tex_handle.clone());
         }
+    }
+
+    fn on_collision_buffer_map(
+        &mut self,
+        event: &crate::future_executor::events::FutureReady<CollisionReadback>,
+    ) {
+        trace!("on_collision_buffer_map");
+        if !self.is_initialized || !self.collision_readback_running {
+            return;
+        }
+        if let Err(e) = &event.0.result {
+            error!("Error while mapping collision readback buffer: {}", e);
+            self.collision_readback_buffer.unmap();
+            self.collision_readback_running = false;
+            return;
+        }
+
+        let no_rbs = event.0.rbs_snapshot.is_empty();
+        let (world_voxels, rb_voxels) = {
+            let mapped = self.collision_readback_buffer.slice(..).get_mapped_range();
+            if let Err(e) = mapped {
+                error!("Error while mapping collision readback buffer: {}", e);
+                self.collision_readback_buffer.unmap();
+                self.collision_readback_running = false;
+                return;
+            }
+            let mapped = mapped.unwrap();
+
+            let rbs = &event.0.rbs_snapshot;
+
+            let mut world_voxels: Vec<IVec2> = Vec::new();
+            let mut rb_voxels: Vec<Vec<(IVec2, f32)>> =
+                (0..rbs.len()).map(|_| Vec::new()).collect();
+
+            let mut current_rb_index = 0usize;
+            let (chunks, remainder) = mapped.as_chunks::<4>();
+            assert!(remainder.is_empty());
+
+            for (word_idx, bytes) in chunks.iter().enumerate() {
+                let mut bits = u32::from_le_bytes(*bytes);
+
+                if word_idx < NUM_COLLISION_INTEGERS as usize {
+                    // World mask: bit index -> world grid position.
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+
+                        let cell_idx = word_idx * 32 + bit;
+                        // Ignore padding bits in the final world word.
+                        if cell_idx >= Self::total_nr_cells() {
+                            break;
+                        }
+                        let x = cell_idx % GRID_WIDTH as usize;
+                        let y = cell_idx / GRID_WIDTH as usize;
+                        world_voxels.push(IVec2::new(x as i32, y as i32));
+                    }
+                } else {
+                    if no_rbs {
+                        break;
+                    }
+
+                    // RB mask: bit index -> global rb_cells index.
+                    let rb_word_idx = word_idx - NUM_COLLISION_INTEGERS as usize;
+
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        let cell_idx = rb_word_idx * 32 + bit;
+                        bits &= bits - 1;
+
+                        // Advance to the body whose range could contain this cell.
+                        while current_rb_index < rbs.len()
+                            && cell_idx >= rbs[current_rb_index].rbcells_end as usize
+                        {
+                            current_rb_index += 1;
+                        }
+
+                        if current_rb_index == rbs.len() {
+                            break;
+                        }
+
+                        let rb = &rbs[current_rb_index];
+                        // Skip gaps between allocated body ranges, if any.
+                        if cell_idx < rb.rbcells_start as usize {
+                            continue;
+                        }
+                        let pos = self.rb_cells_cpu[cell_idx].rb_local_pos;
+                        let matname: N = self.rb_cells_cpu[cell_idx]
+                            .inner_cell
+                            .material_name()
+                            .into();
+                        let mat_idx = self.material_names[&matname];
+                        let material = self.materials[mat_idx].as_ref();
+
+                        let density = if let Some(mat) = material {
+                            mat.density()
+                        } else {
+                            error!(
+                                "Did not find a material for material name {mat_idx}! Make sure to register the material before via `add_material`."
+                            );
+                            0.0
+                        };
+                        rb_voxels[current_rb_index].push((pos, density));
+                    }
+                }
+            }
+
+            (world_voxels, rb_voxels)
+        };
+        debug!("Unmap colbuffer");
+        self.collision_readback_buffer.unmap();
+        self.physics.update_world_collider(world_voxels);
+
+        if !no_rbs {
+            for (idx, voxels) in rb_voxels.into_iter().enumerate() {
+                let rb_handle = self.sim_rb_to_rapier_rb[&idx];
+                if voxels.is_empty() {
+                    trace!(
+                        "Frame: {}, RB {idx} had zero colliders after simulation updated his colliders. Removing from simulation...",
+                        self.frame
+                    );
+                    // self.remove_rigidbody(rb_handle);
+                } else {
+                    // let _ = self.physics.update_rb_collider(rb_handle, &voxels);
+                }
+            }
+        }
+        self.collision_readback_running = false;
     }
 
     pub fn update_rb_force(&mut self, delta: Vec2) {
@@ -1027,131 +1160,6 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> Simulation<N, M, C> {
         Ok(())
     }
 
-    fn on_collision_buffer_map(
-        &mut self,
-        event: &crate::future_executor::events::FutureReady<CollisionReadback>,
-    ) {
-        if !self.is_initialized {
-            return;
-        }
-        if let Err(e) = &event.0.result {
-            error!("Error while mapping collision readback buffer: {}", e);
-            self.collision_readback_buffer.unmap();
-            self.collision_readback_running = false;
-            return;
-        }
-
-        let no_rbs = event.0.rbs_snapshot.is_empty();
-        let (world_voxels, rb_voxels) = {
-            let mapped = self.collision_readback_buffer.slice(..).get_mapped_range();
-            if let Err(e) = mapped {
-                error!("Error while mapping collision readback buffer: {}", e);
-                self.collision_readback_buffer.unmap();
-                self.collision_readback_running = false;
-                return;
-            }
-            let mapped = mapped.unwrap();
-
-            let rbs = &event.0.rbs_snapshot;
-
-            let mut world_voxels: Vec<IVec2> = Vec::new();
-            let mut rb_voxels: Vec<Vec<(IVec2, f32)>> =
-                (0..rbs.len()).map(|_| Vec::new()).collect();
-
-            let mut current_rb_index = 0usize;
-            let (chunks, remainder) = mapped.as_chunks::<4>();
-            assert!(remainder.is_empty());
-
-            for (word_idx, bytes) in chunks.iter().enumerate() {
-                let mut bits = u32::from_le_bytes(*bytes);
-
-                if word_idx < NUM_COLLISION_INTEGERS as usize {
-                    // World mask: bit index -> world grid position.
-                    while bits != 0 {
-                        let bit = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-
-                        let cell_idx = word_idx * 32 + bit;
-                        // Ignore padding bits in the final world word.
-                        if cell_idx >= Self::total_nr_cells() {
-                            break;
-                        }
-                        let x = cell_idx % GRID_WIDTH as usize;
-                        let y = cell_idx / GRID_WIDTH as usize;
-                        world_voxels.push(IVec2::new(x as i32, y as i32));
-                    }
-                } else {
-                    if no_rbs {
-                        break;
-                    }
-
-                    // RB mask: bit index -> global rb_cells index.
-                    let rb_word_idx = word_idx - NUM_COLLISION_INTEGERS as usize;
-
-                    while bits != 0 {
-                        let bit = bits.trailing_zeros() as usize;
-                        let cell_idx = rb_word_idx * 32 + bit;
-                        bits &= bits - 1;
-
-                        // Advance to the body whose range could contain this cell.
-                        while current_rb_index < rbs.len()
-                            && cell_idx >= rbs[current_rb_index].rbcells_end as usize
-                        {
-                            current_rb_index += 1;
-                        }
-
-                        if current_rb_index == rbs.len() {
-                            break;
-                        }
-
-                        let rb = &rbs[current_rb_index];
-                        // Skip gaps between allocated body ranges, if any.
-                        if cell_idx < rb.rbcells_start as usize {
-                            continue;
-                        }
-                        let pos = self.rb_cells_cpu[cell_idx].rb_local_pos;
-                        let matname: N = self.rb_cells_cpu[cell_idx]
-                            .inner_cell
-                            .material_name()
-                            .into();
-                        let mat_idx = self.material_names[&matname];
-                        let material = self.materials[mat_idx].as_ref();
-
-                        let density = if let Some(mat) = material {
-                            mat.density()
-                        } else {
-                            error!(
-                                "Did not find a material for material name {mat_idx}! Make sure to register the material before via `add_material`."
-                            );
-                            0.0
-                        };
-                        rb_voxels[current_rb_index].push((pos, density));
-                    }
-                }
-            }
-
-            (world_voxels, rb_voxels)
-        };
-        self.collision_readback_buffer.unmap();
-        self.physics.update_world_collider(world_voxels);
-
-        if !no_rbs {
-            for (idx, voxels) in rb_voxels.into_iter().enumerate() {
-                let rb_handle = self.sim_rb_to_rapier_rb[&idx];
-                if voxels.is_empty() {
-                    trace!(
-                        "Frame: {}, RB {idx} had zero colliders after simulation updated his colliders. Removing from simulation...",
-                        self.frame
-                    );
-                    // self.remove_rigidbody(rb_handle);
-                } else {
-                    // let _ = self.physics.update_rb_collider(rb_handle, &voxels);
-                }
-            }
-        }
-        self.collision_readback_running = false;
-    }
-
     pub fn remove_rigidbody(&mut self, rb_handle: RigidBodyHandle) {
         let idx = self.rapier_rb_to_sim_rb[&rb_handle];
         self.rapier_rb_to_sim_rb.remove(&rb_handle);
@@ -1173,6 +1181,7 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> GeeseSystem for Simulation<N,
     #[cfg(all(not(target_arch = "wasm32"), debug_assertions))]
     const EVENT_HANDLERS: EventHandlers<Self> = event_handlers()
         .with(Self::update)
+        .with(Self::after_update)
         .with(Self::on_game_render)
         .with(Self::on_display_game_render)
         .with(Self::fixed_step)
@@ -1181,6 +1190,7 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> GeeseSystem for Simulation<N,
     #[cfg(any(target_arch = "wasm32", not(debug_assertions)))]
     const EVENT_HANDLERS: EventHandlers<Self> = event_handlers()
         .with(Self::update)
+        .with(Self::after_update)
         .with(Self::on_game_render)
         .with(Self::on_display_game_render)
         .with(Self::on_collision_buffer_map)
