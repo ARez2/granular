@@ -97,11 +97,14 @@ enum CustomWinitEvent {
 }
 
 /// Control flow:
-///     On winit resumed:  Uninitialized => Preparing
+///     On winit resumed:  Uninitialized => PrepareGraphics
+///     When all graphics stuff initialized: (spawn the user game now) PrepareGraphics => PreparingBeforeRun
 ///     if user called WindowSystem::set_window_size() in their Game::new():
-///         On CustomWinitEvent::WindowResized:   Preparing => Running
+///         waiting_for_window_event = true
+///         On CustomWinitEvent::WindowResized:   PreparingBeforeRun => Running
 ///     else:
-///         On winit::new_events (with cause = Poll):  Preparing => Running
+///         waiting_for_window_event = false
+///         On winit::new_events (with cause = Poll):  PreparingBeforeRun => Running
 ///
 /// Note: This "if" ensures that the surface/ camera resize is already done by the time the user
 /// receives its event::Initialized, so he can use the correct window/surface size from there
