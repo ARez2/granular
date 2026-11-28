@@ -418,7 +418,6 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> Simulation<N, M, C> {
         &mut self,
         event: &crate::future_executor::events::FutureReady<CollisionReadback>,
     ) {
-        trace!("on_collision_buffer_map");
         if !self.is_initialized || !self.collision_readback_running {
             return;
         }
