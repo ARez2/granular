@@ -29,7 +29,7 @@ proc_macros = { path = "proc_macros" }
 anyhow = "1.0.79"
 geese = "0.3.11"
 log = "0.4.33"
-winit = { version = "*" }
+winit = { version = "0.30" }
 palette = "0.7.6"
 web-time = "1.1.0"
 wgpu = "30.0.1"
