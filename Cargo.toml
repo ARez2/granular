@@ -17,7 +17,7 @@ trace = ["granular-core/trace"]
 
 [dependencies]
 granular-core = { path = "granular-core" }
-simulation = { path = "simulation" }
+simulation = { path = "simulation", optional = true }
 proc_macros.workspace = true
 palette.workspace = true
 wgpu.workspace = true

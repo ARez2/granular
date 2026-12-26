@@ -7,7 +7,7 @@ edition = "2024"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-granular = { path = "../.." }
+granular = { path = "../..", features = ["simulation"] }
 
 log.workspace = true
 geese.workspace = true

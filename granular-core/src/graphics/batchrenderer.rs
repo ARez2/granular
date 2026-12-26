@@ -11,6 +11,8 @@ use std::collections::BinaryHeap;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::RwLock;
+use strum::EnumCount;
 use wgpu::util::DeviceExt;
 use wgpu::{
     BindGroup, BindGroupLayout, Buffer, BufferDescriptor, BufferUsages, Color, ColorTargetState,
@@ -99,6 +101,8 @@ impl PartialOrd for BatchQuadEntry {
     }
 }
 
+type QuadHeap = BinaryHeap<std::cmp::Reverse<BatchQuadEntry>>;
+
 #[derive(Debug)]
 struct Batch {
     atlas_idx: usize,
@@ -109,61 +113,157 @@ struct Batch {
 }
 
 /// This is only used internally to tell the render method where it is drawing
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, strum::EnumCount, strum::FromRepr, strum::AsRefStr, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
 enum BatchRenderTarget {
     Game,
     Surface,
 }
+impl Default for BatchRenderTarget {
+    fn default() -> Self {
+        return Self::Surface;
+    }
+}
+impl BatchRenderTarget {
+    fn preferred_texture_filtering(&self) -> wgpu::FilterMode {
+        match self {
+            Self::Game => wgpu::FilterMode::Nearest,
+            Self::Surface => wgpu::FilterMode::Linear,
+        }
+    }
+}
 
-/// A simple batch renderer that supports layering of quads
-pub struct BatchRenderer {
-    ctx: GeeseContextHandle<Self>,
-
-    vertex_buffer: Buffer,
-    index_buffer: Buffer,
-    index_format: IndexFormat,
-
-    quads_to_draw: BinaryHeap<std::cmp::Reverse<BatchQuadEntry>>,
+#[derive(Debug)]
+struct CollectedQuadData {
+    target: BatchRenderTarget,
+    ctx: Arc<RwLock<GeeseContextHandle<BatchRenderer>>>,
+    quads_to_draw: QuadHeap,
     /// This is filled whenever we get an AssetChanged event and then when we create the batches, we check if the quad's texture
     /// is in this set (so it has changed), and if so, we remove and re-add it to our atlasses.
-    /// This is cleared inside of `end_frame`
     changed_asset_ids: HashSet<u64>,
     batches: Vec<Batch>,
     vertices_to_draw: Vec<QuadVertex>,
 
-    globals_bind_group_layout: BindGroupLayout,
-    world_game_bind_group: BindGroup,
-    world_surface_bind_group: BindGroup,
-    surface_pixels_bind_group: BindGroup,
-    ui_points_bind_group: BindGroup,
-
-    shader_handle: AssetHandle<ShaderModule>,
-    render_pipeline: RenderPipeline,
-    clear_color: Color,
-
-    white_pixel_handle: TextureHandle,
-
-    atlas_bind_group_layout: BindGroupLayout,
     atlasses_dirty: bool,
+    // FIXME: Right now, only the layout of the first rendertarget is used (in Geese::new and on_assetchange)
+    atlas_bgl: BindGroupLayout,
     texture_atlasses: Vec<(DynamicTextureAtlas, BindGroup)>,
 }
-#[allow(clippy::too_many_arguments)]
-#[profiling::all_functions]
-impl BatchRenderer {
-    const MAX_QUAD_COUNT: usize = 20000;
-    const MAX_VERTEX_COUNT: usize = BatchRenderer::MAX_QUAD_COUNT * 4;
-    const MAX_INDEX_COUNT: usize = BatchRenderer::MAX_QUAD_COUNT * 6;
+impl CollectedQuadData {
     const DEFAULT_TEXATLAS_WIDTH: u32 = 2048;
     const DEFAULT_TEXATLAS_HEIGHT: u32 = 2048;
-    const DEFAULT_TEXATLAS_FILTERING: wgpu::FilterMode = wgpu::FilterMode::Nearest;
+
+    fn new(target: BatchRenderTarget, ctx: Arc<RwLock<GeeseContextHandle<BatchRenderer>>>) -> Self {
+        let (device, queue) = {
+            let lock = ctx.read().unwrap();
+            let graphics_sys = lock.get::<GraphicsSystem>();
+            (graphics_sys.device().clone(), graphics_sys.queue().clone())
+        };
+        let atlas_bgl = Self::create_atlas_bind_group_layout(&device);
+
+        let target_name = target.as_ref();
+        let atlas_name = format!("BatchRenderer CollectedQuadData({target_name}) atlas");
+        let first_atlas = DynamicTextureAtlas::new(
+            &atlas_name,
+            &device,
+            &queue,
+            Self::DEFAULT_TEXATLAS_WIDTH,
+            Self::DEFAULT_TEXATLAS_HEIGHT,
+            target.preferred_texture_filtering(),
+        );
+        let first_atlas_bg = Self::create_bind_group_for_atlas(&device, &atlas_bgl, &first_atlas);
+        let mut texture_atlasses = vec![(first_atlas, first_atlas_bg)];
+
+        Self {
+            target,
+            ctx,
+            quads_to_draw: QuadHeap::new(),
+            changed_asset_ids: HashSet::default(),
+            batches: vec![],
+            vertices_to_draw: Vec::with_capacity(1000),
+
+            atlasses_dirty: false,
+            atlas_bgl,
+            texture_atlasses,
+        }
+    }
+
+    /// Creates the BGL for the texture atlas
+    fn create_atlas_bind_group_layout(device: &Device) -> BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Atlas bind group layout"),
+            entries: &[
+                // Texture
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                // Sampler
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        })
+    }
+
+    /// Creates the bind group for the texture atlas
+    fn create_bind_group_for_atlas(
+        device: &Device,
+        atlas_bgl: &BindGroupLayout,
+        atlas: &DynamicTextureAtlas,
+    ) -> BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(atlas.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(atlas.sampler()),
+                },
+            ],
+            layout: atlas_bgl,
+            label: Some(&format!("Bind group for {:?}", atlas)),
+        })
+    }
+
+    fn insert_texture_into_atlas(&mut self, handle: &TextureHandle) -> usize {
+        let texture_size = {
+            let c = self.ctx.read().unwrap();
+            let asset_sys = c.get::<AssetSystem>();
+            let tex = asset_sys.get(handle).unwrap().texture();
+            UVec2::new(tex.size().width, tex.size().height)
+        };
+        let mut used_texture_atlas_idx = 0;
+        for (idx, (atlas, _)) in self.texture_atlasses.iter_mut().enumerate() {
+            if atlas.add_texture(handle.clone(), texture_size).is_ok() {
+                used_texture_atlas_idx = idx;
+                break;
+            }
+        }
+        used_texture_atlas_idx
+    }
+
+    fn clear(&mut self) {
+        self.quads_to_draw.clear();
+        self.changed_asset_ids.clear();
+        self.batches.clear();
+        self.vertices_to_draw.clear();
+    }
 
     /// Handles batching and issuing draw calls accordingly
-    fn create_batches(&mut self) {
+    fn create_batches(&mut self, max_textures: u32) {
         let total_quads_to_draw = self.quads_to_draw.len();
-        let max_textures = {
-            let graphics_sys = self.ctx.get::<GraphicsSystem>();
-            graphics_sys.device().limits().max_bindings_per_bind_group / 2
-        };
 
         let mut previous_layer = 0;
         let mut previous_atlas_index = 0;
@@ -285,175 +385,214 @@ impl BatchRenderer {
             draw_space: previous_draw_space,
         });
     }
+}
 
-    fn prepare_to_render(&mut self) {
-        if self.quads_to_draw.is_empty() {
-            return;
-        }
-        self.create_batches();
+type SharedQuadData = Arc<wasm_sync::RwLock<[CollectedQuadData; BatchRenderTarget::COUNT]>>;
 
-        let device = {
-            let mut graphics_sys = self.ctx.get_mut::<GraphicsSystem>();
-            let mut context = graphics_sys.render_context();
+/// This is a collection of wgpu data which is cheap to clone (since its all just handles)
+#[derive(Clone)]
+struct BatchRendererGpuResources {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
 
-            // Write the data from vertices to the vertex buffer
-            // if this panics, increase MAX_QUAD_COUNT
-            context.queue.write_buffer(
-                &self.vertex_buffer,
-                0,
-                bytemuck::cast_slice(&self.vertices_to_draw),
-            );
-            context.device.clone()
-        };
+    render_pipeline: wgpu::RenderPipeline,
 
-        // meaning if we will want to render quads with textures, which havent been rendered to any atlas yet or have changed
-        if self.atlasses_dirty {
-            let mut atlas_encoder =
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Atlas command encoder"),
-                });
+    globals_bind_group_layout: BindGroupLayout,
+    world_game_bind_group: wgpu::BindGroup,
+    world_surface_bind_group: wgpu::BindGroup,
+    surface_pixels_bind_group: wgpu::BindGroup,
+    ui_points_bind_group: wgpu::BindGroup,
+}
 
-            {
-                let asset_sys = self.ctx.get::<AssetSystem>();
-                for (atlas, _) in &mut self.texture_atlasses {
-                    atlas.rebuild_atlas(
-                        |handle| asset_sys.get(handle).unwrap().texture(),
-                        &mut atlas_encoder,
-                    );
-                }
-            }
-            {
-                let mut graphics_sys = self.ctx.get_mut::<GraphicsSystem>();
-                let mut context = graphics_sys.render_context();
-                context.queue.submit(Some(atlas_encoder.finish()));
-            }
-            self.atlasses_dirty = false;
-        }
+/// A simple batch renderer that supports layering of quads
+pub struct BatchRenderer {
+    ctx: Arc<wasm_sync::RwLock<GeeseContextHandle<Self>>>,
+
+    /// Specifies in which heap inside of `quads_to_draw` new quads will be recorded
+    current_target: BatchRenderTarget,
+    /// Each BatchRenderTarget will have its own data for quads which need to be drawn
+    quad_data: SharedQuadData,
+
+    gpu_data: BatchRendererGpuResources,
+    clear_color: Color,
+    // Resource creation/ asset management
+    combined_vertices_to_draw: Vec<QuadVertex>,
+    index_format: IndexFormat,
+    shader_handle: AssetHandle<ShaderModule>,
+    white_pixel_handle: TextureHandle,
+}
+#[allow(clippy::too_many_arguments)]
+#[profiling::all_functions]
+impl BatchRenderer {
+    const MAX_QUAD_COUNT: usize = 20000;
+    const MAX_VERTEX_COUNT: usize = BatchRenderer::MAX_QUAD_COUNT * 4;
+    const MAX_INDEX_COUNT: usize = BatchRenderer::MAX_QUAD_COUNT * 6;
+
+    fn on_record_game_commands(&mut self, _: &graphics::events::RecordGameRenderingCommands) {
+        self.set_current_render_target(BatchRenderTarget::Game);
     }
 
-    fn render_batch_layers(&mut self, clear: bool, render_target: BatchRenderTarget) {
-        if self.quads_to_draw.is_empty() && !clear {
-            return;
-        }
-        self.prepare_to_render();
+    fn on_record_ui_commands(&mut self, _: &graphics::events::RecordUiRenderingCommands) {
+        self.set_current_render_target(BatchRenderTarget::Surface);
+    }
 
-        let view = self.ctx.get::<Camera>().render_view();
-        let viewport = view.game_viewport_surface_px;
-        let surface_size = view.presentation_settings.surface_size;
-        let target_size = match render_target {
-            BatchRenderTarget::Game => {
-                coord_mapping::game_target_size(view.presentation_settings.game_resolution)
-            }
-            BatchRenderTarget::Surface => surface_size,
-        };
+    fn on_collect_gpu_work(&mut self, event: &graphics::events::CollectGpuWork) {
+        let gpu_data = self.gpu_data.clone();
+        let mut working_quaddata = self.quad_data.clone();
+        let render_view = self.ctx.read().unwrap().get::<Camera>().render_view();
 
-        let mut graphics_sys = self.ctx.get_mut::<GraphicsSystem>();
-        let mut context = graphics_sys.render_context();
+        let viewport = render_view.game_viewport_surface_px;
+        let surface_size = render_view.presentation_settings.surface_size;
+        let idx_format = self.index_format;
+        let clearcolor = self.clear_color;
 
         let layer_range = i32::MIN..i32::MAX;
 
-        #[cfg(feature = "trace")]
-        let prof = context.profiler.lock().unwrap();
-        #[cfg(feature = "trace")]
-        let mut profiler_scope = prof.scope("BatchRenderer render", &mut context.encoder);
+        event.collector.push(move |render_context| {
+            #[cfg(feature = "trace")]
+            let prof = render_context.profiler.lock().unwrap();
+            #[cfg(feature = "trace")]
+            let mut profiler_scope = prof.scope("BatchRenderer render", &mut context.encoder);
 
-        let rpass_desc = wgpu::RenderPassDescriptor {
-            label: Some("BatchRenderer render pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &context.view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: match clear {
-                        true => wgpu::LoadOp::Clear(self.clear_color),
-                        false => wgpu::LoadOp::Load,
-                    },
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        };
-
-        #[cfg(feature = "trace")]
-        let mut rpass = profiler_scope.scoped_render_pass("main render pass", rpass_desc);
-        #[cfg(not(feature = "trace"))]
-        let mut rpass = context.encoder.begin_render_pass(&rpass_desc);
-
-        // Matrices include presentation placement. Never apply the viewport twice.
-        rpass.set_viewport(
-            0.0,
-            0.0,
-            target_size.x as f32,
-            target_size.y as f32,
-            0.0,
-            1.0,
-        );
-        for batch in &self.batches {
-            rpass.set_pipeline(&self.render_pipeline);
-
-            let globals = match (batch.draw_space, render_target) {
-                (DrawSpace::World, BatchRenderTarget::Game) => {
-                    rpass.set_scissor_rect(0, 0, target_size.x, target_size.y);
-                    &self.world_game_bind_group
+            let mut do_clear = true;
+            let mut vertex_buffer_offset = 0;
+            for data in working_quaddata.write().unwrap().iter_mut() {
+                if data.quads_to_draw.is_empty() && !do_clear {
+                    continue;
                 }
-                (DrawSpace::World, BatchRenderTarget::Surface) => {
-                    rpass.set_scissor_rect(
-                        viewport.origin.x,
-                        viewport.origin.y,
-                        viewport.size.x,
-                        viewport.size.y,
+
+                data.create_batches(render_context.device.limits().max_bindings_per_bind_group / 2);
+                // meaning if we will want to render quads with textures, which havent been rendered to any atlas yet or have changed
+                if data.atlasses_dirty {
+                    let mut atlas_encoder = render_context.device.create_command_encoder(
+                        &wgpu::CommandEncoderDescriptor {
+                            label: Some("Atlas command encoder"),
+                        },
                     );
-                    &self.world_surface_bind_group
-                }
-                (DrawSpace::SurfacePixels, BatchRenderTarget::Surface) => {
-                    rpass.set_scissor_rect(0, 0, surface_size.x, surface_size.y);
-                    &self.surface_pixels_bind_group
-                }
-                (DrawSpace::UiPoints, BatchRenderTarget::Surface) => {
-                    rpass.set_scissor_rect(0, 0, surface_size.x, surface_size.y);
-                    &self.ui_points_bind_group
-                }
-                _ => panic!("SurfacePixels and UiPoints require the surface render phase"),
-            };
-            rpass.set_bind_group(0, globals, &[]);
 
-            rpass.set_index_buffer(self.index_buffer.slice(..), self.index_format);
-            rpass.set_vertex_buffer(
-                0,
-                self.vertex_buffer.slice(
-                    (batch.vertices_range.start * VERTEX_SIZE as u64)
-                        ..(batch.vertices_range.end * VERTEX_SIZE as u64),
-                ),
-            );
+                    {
+                        let lock = data.ctx.read().unwrap();
+                        let asset_sys = lock.get::<AssetSystem>();
+                        for (atlas, _) in &mut data.texture_atlasses {
+                            atlas.rebuild_atlas(
+                                |handle| asset_sys.get(handle).unwrap().texture(),
+                                &mut atlas_encoder,
+                            );
+                        }
+                    }
+                    render_context.queue.submit(Some(atlas_encoder.finish()));
+                    data.atlasses_dirty = false;
+                }
 
-            rpass.set_bind_group(1, &self.texture_atlasses[batch.atlas_idx].1, &[]);
-            rpass.draw_indexed(0..batch.indices_end, 0, 0..1);
+                let vertex_slice: &[u8] = bytemuck::cast_slice(&data.vertices_to_draw);
+                vertex_buffer_offset += vertex_slice.len() as u64;
+                // Write the data from vertices to the vertex buffer
+                // if this panics, increase MAX_QUAD_COUNT
+                render_context.queue.write_buffer(
+                    &gpu_data.vertex_buffer,
+                    0,
+                    bytemuck::cast_slice(&data.vertices_to_draw),
+                );
+
+                let (rpass_view, target_size) = match data.target {
+                    BatchRenderTarget::Game => (
+                        &render_context.game_view,
+                        coord_mapping::game_target_size(
+                            render_view.presentation_settings.game_resolution,
+                        ),
+                    ),
+                    BatchRenderTarget::Surface => (&render_context.surface_view, surface_size),
+                };
+                let rpass_desc = wgpu::RenderPassDescriptor {
+                    label: Some(&format!(
+                        "BatchRenderer {} render pass",
+                        data.target.as_ref()
+                    )),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: rpass_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: match do_clear {
+                                true => wgpu::LoadOp::Clear(clearcolor),
+                                false => wgpu::LoadOp::Load,
+                            },
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                };
+                do_clear = false;
+
+                #[cfg(feature = "trace")]
+                let mut rpass = profiler_scope.scoped_render_pass("main render pass", rpass_desc);
+                #[cfg(not(feature = "trace"))]
+                let mut rpass = render_context.encoder.begin_render_pass(&rpass_desc);
+
+                // Matrices include presentation placement. Never apply the viewport twice.
+                rpass.set_viewport(
+                    0.0,
+                    0.0,
+                    target_size.x as f32,
+                    target_size.y as f32,
+                    0.0,
+                    1.0,
+                );
+
+                for batch in &data.batches {
+                    rpass.set_pipeline(&gpu_data.render_pipeline);
+
+                    let globals = match (batch.draw_space, data.target) {
+                        (DrawSpace::World, BatchRenderTarget::Game) => {
+                            rpass.set_scissor_rect(0, 0, target_size.x, target_size.y);
+                            &gpu_data.world_game_bind_group
+                        }
+                        (DrawSpace::World, BatchRenderTarget::Surface) => {
+                            rpass.set_scissor_rect(
+                                viewport.origin.x,
+                                viewport.origin.y,
+                                viewport.size.x,
+                                viewport.size.y,
+                            );
+                            &gpu_data.world_surface_bind_group
+                        }
+                        (DrawSpace::SurfacePixels, BatchRenderTarget::Surface) => {
+                            rpass.set_scissor_rect(0, 0, surface_size.x, surface_size.y);
+                            &gpu_data.surface_pixels_bind_group
+                        }
+                        (DrawSpace::UiPoints, BatchRenderTarget::Surface) => {
+                            rpass.set_scissor_rect(0, 0, surface_size.x, surface_size.y);
+                            &gpu_data.ui_points_bind_group
+                        }
+                        _ => panic!("SurfacePixels and UiPoints require the surface render phase"),
+                    };
+                    rpass.set_bind_group(0, globals, &[]);
+
+                    rpass.set_index_buffer(gpu_data.index_buffer.slice(..), idx_format);
+                    rpass.set_vertex_buffer(
+                        0,
+                        gpu_data.vertex_buffer.slice(
+                            (batch.vertices_range.start * VERTEX_SIZE as u64)
+                                ..(batch.vertices_range.end * VERTEX_SIZE as u64),
+                        ),
+                    );
+
+                    rpass.set_bind_group(1, &data.texture_atlasses[batch.atlas_idx].1, &[]);
+                    rpass.draw_indexed(0..batch.indices_end, 0, 0..1);
+                }
+
+                data.clear();
+            }
+        });
+    }
+
+    fn set_current_render_target(&mut self, new_target: BatchRenderTarget) {
+        if new_target != self.current_target {
+            self.current_target = new_target;
         }
-    }
-
-    fn on_game_render(&mut self, _: &graphics::events::RenderGame) {
-        self.render_batch_layers(true, BatchRenderTarget::Game);
-    }
-    fn on_game_render_done(&mut self, _: &graphics::events::GameRenderingDone) {
-        self.end_frame();
-    }
-
-    fn on_ui_render(&mut self, _: &graphics::events::RenderUi) {
-        self.render_batch_layers(false, BatchRenderTarget::Surface);
-    }
-    fn on_ui_render_done(&mut self, _: &graphics::events::UiRenderingDone) {
-        self.end_frame();
-    }
-
-    /// Performs clean-up at the end of the frame
-    fn end_frame(&mut self) {
-        self.batches.clear();
-        self.quads_to_draw.clear();
-        self.changed_asset_ids.clear();
-        self.vertices_to_draw.clear();
     }
 
     /// Records a new quad that needs to be drawn this frame with positive angles rotating CCW in World and CW in SurfacePixels/UiPoints.
@@ -478,7 +617,12 @@ impl BatchRenderer {
             }
             QuadTex::Texture(handle) => {
                 let mut has_texture = false;
-                for (idx, (atlas, _)) in self.texture_atlasses.iter().enumerate() {
+                for (idx, (atlas, _)) in self.quad_data.read().unwrap()
+                    [self.current_target as usize]
+                    .texture_atlasses
+                    .iter()
+                    .enumerate()
+                {
                     if atlas.contains_texture(&handle) {
                         has_texture = true;
                         used_texture_atlas_idx = idx;
@@ -486,31 +630,29 @@ impl BatchRenderer {
                     }
                 }
                 if !has_texture {
-                    self.atlasses_dirty = true;
-                    let texture_size = {
-                        let asset_sys = self.ctx.get::<AssetSystem>();
-                        let tex = asset_sys.get(&handle).unwrap().texture();
-                        UVec2::new(tex.size().width, tex.size().height)
-                    };
-                    self.insert_texture_into_atlas(&handle);
+                    let mut lock = self.quad_data.write().unwrap();
+                    lock[self.current_target as usize].atlasses_dirty = true;
+                    lock[self.current_target as usize].insert_texture_into_atlas(&handle);
                 }
                 InternalQuadTex::Texture(handle)
             }
         };
 
         let rgba: [f32; 4] = color.into_gpu_color();
-        self.quads_to_draw.push(std::cmp::Reverse(BatchQuadEntry {
-            layer,
-            draw_space,
-            used_texture_atlas_idx,
-            quad: Quad {
-                topleft,
-                size,
-                angle,
-                color: rgba,
-                texture: internal_tex,
-            },
-        }));
+        self.quad_data.write().unwrap()[self.current_target as usize]
+            .quads_to_draw
+            .push(std::cmp::Reverse(BatchQuadEntry {
+                layer,
+                draw_space,
+                used_texture_atlas_idx,
+                quad: Quad {
+                    topleft,
+                    size,
+                    angle,
+                    color: rgba,
+                    texture: internal_tex,
+                },
+            }));
     }
 
     /// Records a new quad that needs to be drawn this frame. Draws the quad with its center at the `center` position and extending `size/2` to either side with positive angles rotating CCW in World and CW in SurfacePixels/UiPoints.
@@ -545,10 +687,15 @@ impl BatchRenderer {
 
     /// Notifies the BatchRenderer that this texture has changed it's content and needs to be updated
     pub fn mark_quad_texture_dirty(&mut self, texture: AssetHandle<TextureBundle>) {
-        for (idx, (atlas, _)) in self.texture_atlasses.iter_mut().enumerate() {
+        let mut data = self.quad_data.write().unwrap();
+        for (idx, (atlas, _)) in data[self.current_target as usize]
+            .texture_atlasses
+            .iter_mut()
+            .enumerate()
+        {
             if atlas.contains_texture(&texture) {
                 atlas.mark_texture_dirty(texture);
-                self.atlasses_dirty = true;
+                data[self.current_target as usize].atlasses_dirty = true;
                 break;
             }
         }
@@ -574,60 +721,50 @@ impl BatchRenderer {
         };
 
         let rgba: [f32; 4] = color.into_gpu_color();
-        self.quads_to_draw.push(std::cmp::Reverse(BatchQuadEntry {
-            layer,
-            draw_space,
-            used_texture_atlas_idx: 0,
-            quad: Quad {
-                topleft,
-                size,
-                angle: 0.0,
-                color: rgba,
-                texture: InternalQuadTex::Circle {
-                    normalized_thickness,
+        self.quad_data.write().unwrap()[self.current_target as usize]
+            .quads_to_draw
+            .push(std::cmp::Reverse(BatchQuadEntry {
+                layer,
+                draw_space,
+                used_texture_atlas_idx: 0,
+                quad: Quad {
+                    topleft,
+                    size,
+                    angle: 0.0,
+                    color: rgba,
+                    texture: InternalQuadTex::Circle {
+                        normalized_thickness,
+                    },
                 },
-            },
-        }));
-    }
-
-    fn insert_texture_into_atlas(&mut self, handle: &TextureHandle) -> usize {
-        let texture_size = {
-            let asset_sys = self.ctx.get::<AssetSystem>();
-            let tex = asset_sys.get(handle).unwrap().texture();
-            UVec2::new(tex.size().width, tex.size().height)
-        };
-        let mut used_texture_atlas_idx = 0;
-        for (idx, (atlas, _)) in self.texture_atlasses.iter_mut().enumerate() {
-            if atlas.add_texture(handle.clone(), texture_size).is_ok() {
-                used_texture_atlas_idx = idx;
-                break;
-            }
-        }
-        used_texture_atlas_idx
+            }));
     }
 
     /// Reloads parts of the renderer depending on what asset changed. Ignored on wasm
     #[cfg(not(target_arch = "wasm32"))]
     fn on_assetchange(&mut self, event: &crate::assets::events::AssetChanged) {
-        let asset_sys = self.ctx.get::<AssetSystem>();
+        let lock = self.ctx.read().unwrap();
+        let asset_sys = lock.get::<AssetSystem>();
         if event.asset_id == **self.shader_handle.id() {
-            let graphics_sys = self.ctx.get::<GraphicsSystem>();
-            self.render_pipeline = Self::create_render_pipeline(
+            let graphics_sys = lock.get::<GraphicsSystem>();
+            self.gpu_data.render_pipeline = Self::create_render_pipeline(
                 graphics_sys.device(),
                 &[
-                    Some(&self.globals_bind_group_layout),
-                    Some(&self.atlas_bind_group_layout),
+                    Some(&self.gpu_data.globals_bind_group_layout),
+                    Some(&self.quad_data.read().unwrap()[0].atlas_bgl),
                 ],
                 asset_sys.get(&self.shader_handle).unwrap(),
                 graphics_sys.get_game_view_format(),
             );
         } else {
-            self.changed_asset_ids.insert(event.asset_id);
+            self.quad_data.write().unwrap()[self.current_target as usize]
+                .changed_asset_ids
+                .insert(event.asset_id);
         }
     }
 
     pub fn get_surface_size(&self) -> UVec2 {
-        let size = self.ctx.get::<GraphicsSystem>().get_surface_resolution();
+        let l = self.ctx.read().unwrap();
+        let size = l.get::<GraphicsSystem>().get_surface_resolution();
         UVec2::new(size.width, size.height)
     }
 
@@ -712,55 +849,6 @@ impl BatchRenderer {
         })
     }
 
-    /// Creates the BGL for the texture atlas
-    fn create_atlas_bind_group_layout(device: &Device) -> BindGroupLayout {
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Atlas bind group layout"),
-            entries: &[
-                // Texture
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Sampler
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        })
-    }
-
-    /// Creates the bind group for the texture atlas
-    fn create_bind_group_for_atlas(
-        device: &Device,
-        atlas_bgl: &BindGroupLayout,
-        atlas: &DynamicTextureAtlas,
-    ) -> BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(atlas.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(atlas.sampler()),
-                },
-            ],
-            layout: atlas_bgl,
-            label: Some(&format!("Bind group for {:?}", atlas)),
-        })
-    }
-
     /// Creates an array of indices, following the typical quad indexing method (0-1-2, 2-3-0)
     fn create_indices() -> [u32; BatchRenderer::MAX_INDEX_COUNT] {
         let mut indices: [u32; BatchRenderer::MAX_INDEX_COUNT] =
@@ -791,17 +879,15 @@ impl GeeseSystem for BatchRenderer {
 
     #[cfg(target_arch = "wasm32")]
     const EVENT_HANDLERS: EventHandlers<Self> = event_handlers()
-        .with(Self::on_game_render)
-        .with(Self::on_game_render_done)
-        .with(Self::on_ui_render)
-        .with(Self::on_ui_render_done);
+        .with(Self::on_record_game_commands)
+        .with(Self::on_record_ui_commands)
+        .with(Self::on_collect_gpu_work);
     #[cfg(not(target_arch = "wasm32"))]
     const EVENT_HANDLERS: EventHandlers<Self> = event_handlers()
         .with(Self::on_assetchange)
-        .with(Self::on_game_render)
-        .with(Self::on_game_render_done)
-        .with(Self::on_ui_render)
-        .with(Self::on_ui_render_done);
+        .with(Self::on_record_game_commands)
+        .with(Self::on_record_ui_commands)
+        .with(Self::on_collect_gpu_work);
 
     fn new(mut ctx: geese::GeeseContextHandle<Self>) -> Self {
         let graphics_sys = ctx.get::<GraphicsSystem>();
@@ -882,69 +968,73 @@ impl GeeseSystem for BatchRenderer {
             &globals_bind_group_layout,
             camera.ui_points_to_clip_buffer(),
         );
-
-        let atlas_bgl = Self::create_atlas_bind_group_layout(device);
-        let first_atlas = DynamicTextureAtlas::new(
-            "BatchRenderer atlas",
-            device,
-            queue,
-            Self::DEFAULT_TEXATLAS_WIDTH,
-            Self::DEFAULT_TEXATLAS_HEIGHT,
-            Self::DEFAULT_TEXATLAS_FILTERING,
-        );
-        let first_atlas_bg = Self::create_bind_group_for_atlas(device, &atlas_bgl, &first_atlas);
-        let mut texture_atlasses = vec![(first_atlas, first_atlas_bg)];
-
         drop(graphics_sys);
         drop(camera);
+
+        let wrapped_ctx = Arc::new(wasm_sync::RwLock::new(ctx));
+        let mut quad_data = core::array::from_fn(|idx| {
+            CollectedQuadData::new(
+                BatchRenderTarget::from_repr(idx).unwrap(),
+                wrapped_ctx.clone(),
+            )
+        });
+
         let white_pixel_handle = {
-            let mut asset_sys = ctx.get_mut::<AssetSystem>();
+            let mut lock = wrapped_ctx.write().unwrap();
+            let mut asset_sys = lock.get_mut::<AssetSystem>();
             asset_sys.register(white_pixel)
         };
-        texture_atlasses[0]
-            .0
-            .add_texture(white_pixel_handle.clone(), UVec2::new(1, 1));
+        // Insert the white pixel into each first atlas
+        for data in &mut quad_data {
+            data.texture_atlasses[0]
+                .0
+                .add_texture(white_pixel_handle.clone(), UVec2::new(1, 1));
+        }
 
-        let shader_handle = ctx
-            .get_mut::<AssetSystem>()
-            .load(asset_source!("../shaders/batch_renderer.wgsl"), ())
-            .unwrap();
-        let graphics_sys = ctx.get::<GraphicsSystem>();
-        let render_pipeline = Self::create_render_pipeline(
-            graphics_sys.device(),
-            &[Some(&globals_bind_group_layout), Some(&atlas_bgl)],
-            ctx.get::<AssetSystem>().get(&shader_handle).unwrap(),
-            graphics_sys.get_game_view_format(),
-        );
-        drop(graphics_sys);
-
-        Self {
-            ctx,
-
+        let shader_handle = {
+            let mut lock = wrapped_ctx.write().unwrap();
+            lock.get_mut::<AssetSystem>()
+                .load(asset_source!("../shaders/batch_renderer.wgsl"), ())
+                .unwrap()
+        };
+        let render_pipeline = {
+            let lock = wrapped_ctx.read().unwrap();
+            let graphics_sys = lock.get::<GraphicsSystem>();
+            Self::create_render_pipeline(
+                graphics_sys.device(),
+                &[
+                    Some(&globals_bind_group_layout),
+                    Some(&quad_data[0].atlas_bgl),
+                ],
+                lock.get::<AssetSystem>().get(&shader_handle).unwrap(),
+                graphics_sys.get_game_view_format(),
+            )
+        };
+        let quad_data = Arc::new(wasm_sync::RwLock::new(quad_data));
+        let gpu_data = BatchRendererGpuResources {
             vertex_buffer,
             index_buffer,
-            index_format: wgpu::IndexFormat::Uint32,
-
-            quads_to_draw: BinaryHeap::new(),
-            changed_asset_ids: HashSet::default(),
-            batches: vec![],
-            vertices_to_draw: Vec::with_capacity(1000),
+            render_pipeline,
 
             globals_bind_group_layout,
             world_game_bind_group,
             world_surface_bind_group,
             surface_pixels_bind_group,
             ui_points_bind_group,
+        };
 
-            shader_handle,
-            render_pipeline,
+        Self {
+            ctx: wrapped_ctx,
+
+            current_target: BatchRenderTarget::default(),
+            quad_data,
+
+            gpu_data,
             clear_color: Color::BLACK,
-
+            combined_vertices_to_draw: Vec::with_capacity(2000),
+            index_format: wgpu::IndexFormat::Uint32,
+            shader_handle,
             white_pixel_handle,
-
-            atlas_bind_group_layout: atlas_bgl,
-            atlasses_dirty: false,
-            texture_atlasses,
         }
     }
 }

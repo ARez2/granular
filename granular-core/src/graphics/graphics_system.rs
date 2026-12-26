@@ -22,38 +22,98 @@ use winit::{
 use crate::{
     AssetSystem, CustomWinitEvent,
     graphics::{
-        Texture2D, TextureBundle, TextureHandle, WindowSystem,
+        Texture2D, TextureBundle, TextureHandle, WindowSystem, events::GpuWorkCollector,
         helpers::coord_mapping::game_target_size, validate_wgsl,
     },
     utils::*,
 };
 
 pub mod events {
+    use super::RenderContext;
+    use std::sync::Arc;
+
+    /// A function which records some GPU work
+    type RegisterGpuWorkFn = Box<dyn FnOnce(&mut RenderContext) + Send + 'static>;
+
+    /// A helper struct to collect all the GPU work for one frame.
+    #[derive(Clone, Default)]
+    pub struct GpuWorkCollector {
+        work_list: Arc<wasm_sync::Mutex<Vec<RegisterGpuWorkFn>>>,
+    }
+    impl GpuWorkCollector {
+        /// Registers a new function which will record some GPU work (like writing to the CommandEncoder, writing buffers etc.).
+        /// That function will be called by the GraphicsSystem to batch together all GPU work before finishing the frame command encoder.
+        ///
+        /// It needs to be ensured that the resources being used by this function are still valid AFTER the function calling `push` has exited.
+        /// Most wgpu stuff are handles, which implement `Clone` like the `pipeline` variable in the example below.
+        /// But some custom state may need to be wrapped inside an `Arc<Mutex<...>>` (or similar) like the `some_value` in the example below.
+        ///
+        /// Here's an example:
+        /// ```ignore
+        /// struct MySystem {
+        ///     pipeline: wgpu::RenderPipeline,
+        ///     // Note: You only need the Arc<Mutex<...>> if you actually want to modify this inside the recording function
+        ///     some_value_or_struct: Arc<Mutex<i32>>,
+        /// }
+        ///
+        /// ...
+        ///
+        /// impl MySystem {
+        ///     fn record_gpu_work(&mut self, event: &CollectGpuWork) {
+        ///         let pipeline = self.pipeline.clone();
+        ///         // Note: You only need the Arc<Mutex<...>> if you actually want to modify this inside the recording function
+        ///         let cloned_value = Arc::clone(&some_value_or_struct);
+        ///
+        ///         event.collector.push(move |render_ctx: RenderContext| {
+        ///             let value = cloned_value.lock().unwrap();
+        ///             record_some_work_here(render_ctx, pipeline, value);
+        ///         });
+        ///     }
+        /// }
+        /// ```
+        pub fn push<F>(&self, register_gpu_work_fn: F)
+        where
+            F: FnOnce(&mut RenderContext) + Send + 'static,
+        {
+            self.work_list
+                .lock()
+                .unwrap()
+                .push(Box::new(register_gpu_work_fn));
+        }
+
+        pub(super) fn drain(&self) -> Vec<RegisterGpuWorkFn> {
+            std::mem::take(&mut *self.work_list.lock().unwrap())
+        }
+    }
+
+    /// This is the main event for systems to register their GPU work (like commands, buffer writes etc.)
+    /// to the engine. Use `event.collector.push(`
+    pub struct CollectGpuWork {
+        pub collector: GpuWorkCollector,
+    }
+
+    /// this is used to finish the frame after all systems have handled CollectGpuWork
+    pub(super) struct AllGpuWorkCollected {
+        pub(super) collector: GpuWorkCollector,
+    }
+
     pub struct GameResolutionChanged {}
 
-    pub struct RunSimulation {}
-    pub struct FinishSimulation {}
-    pub struct AfterSimulation {}
+    pub struct PrepareRender {}
+    /// The public event for recording your game's drawing commands
     pub struct RecordGameRenderingCommands {}
     /// Event for internal renderers to dispatch commands to for ex. the BatchRenderer
     pub(crate) struct RecordInternalGameRenderingCommands {}
-    /// Freeze CPU transforms and upload uniforms after updates, before drawing.
-    pub(crate) struct PrepareRender {}
-    pub struct RenderGame {}
-    pub struct GameRenderingDone {}
-    pub(crate) struct DisplayGame {}
-    pub(crate) struct DisplayGameDone {}
     pub struct RecordUiRenderingCommands {}
     pub(crate) struct RecordInternalUiRenderingCommands {}
-    pub struct RenderUi {}
-    pub(crate) struct UiRenderingDone {}
 }
 
 pub struct RenderContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     frame: SurfaceTexture,
-    pub view: TextureView,
+    pub game_view: TextureView,
+    pub surface_view: TextureView,
     pub encoder: CommandEncoder,
     #[cfg(feature = "trace")]
     pub profiler: Arc<Mutex<GpuProfiler>>,
@@ -400,121 +460,6 @@ impl GraphicsSystem {
             .configure(&state.device, &state.surface_config);
     }
 
-    fn begin_frame(
-        &mut self,
-        existing_ctx: Option<RenderContext>,
-        frame_name: &str,
-        render_to_game: bool,
-    ) {
-        self.device().poll(wgpu::wgt::PollType::Poll);
-        let GraphicsSystemState::Ready(state) = &mut self.state else {
-            error!("GraphicsSystem is not ready!");
-            return;
-        };
-
-        let window = self.ctx.get::<WindowSystem>().window_handle();
-
-        // always create a new encoder to ensure ordering
-        let encoder = state
-            .device
-            .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some(&format!("{} command encoder", frame_name)),
-            });
-
-        if let Some(ctx) = existing_ctx {
-            let frame = ctx.frame;
-            let view = if render_to_game {
-                let asset_sys = self.ctx.get::<AssetSystem>();
-                let tex = asset_sys
-                    .get(self.game_texture_handle.as_ref().unwrap())
-                    .unwrap();
-                tex.view().clone()
-            } else {
-                frame.texture.create_view(&wgpu::TextureViewDescriptor {
-                    format: Some(Self::calculate_surface_view_format(
-                        &state.surface_config.format,
-                    )),
-                    ..Default::default()
-                })
-            };
-
-            ctx.queue.submit(Some(ctx.encoder.finish()));
-            self.context = Some(RenderContext {
-                device: ctx.device,
-                queue: ctx.queue,
-                frame,
-                view,
-                encoder,
-                #[cfg(feature = "trace")]
-                profiler: ctx.profiler,
-            });
-        } else {
-            let frame = match state.surface.get_current_texture() {
-                CurrentSurfaceTexture::Success(frame) => frame,
-                CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => {
-                    // Try again later
-                    window.request_redraw();
-                    error!("Surface got a timeout or is occluded. Try again later.");
-                    return;
-                }
-                CurrentSurfaceTexture::Suboptimal(texture) => {
-                    drop(texture);
-
-                    state
-                        .surface
-                        .configure(&state.device, &state.surface_config);
-                    window.request_redraw();
-                    error!("Surface isnt optimal. Try again next frame.");
-                    return;
-                }
-                CurrentSurfaceTexture::Outdated => {
-                    state
-                        .surface
-                        .configure(&state.device, &state.surface_config);
-                    window.request_redraw();
-                    error!("The surface is outdated. Try again next frame.");
-                    return;
-                }
-                CurrentSurfaceTexture::Validation => {
-                    unreachable!("No error scope registered, so validation errors will panic")
-                }
-                CurrentSurfaceTexture::Lost => {
-                    state.surface = state.instance.create_surface(window.clone()).unwrap();
-                    state
-                        .surface
-                        .configure(&state.device, &state.surface_config);
-                    window.request_redraw();
-                    error!("The surface has been lost. Try again next frame.");
-                    return;
-                }
-            };
-            let view = if render_to_game {
-                let asset_sys = self.ctx.get::<AssetSystem>();
-                let tex = asset_sys
-                    .get(self.game_texture_handle.as_ref().unwrap())
-                    .unwrap();
-                tex.view().clone()
-            } else {
-                frame.texture.create_view(&wgpu::TextureViewDescriptor {
-                    format: Some(Self::calculate_surface_view_format(
-                        &state.surface_config.format,
-                    )),
-                    ..Default::default()
-                })
-            };
-
-            self.context = Some(RenderContext {
-                device: state.device.clone(),
-                queue: state.queue.clone(),
-                frame,
-                view,
-                encoder,
-                #[cfg(feature = "trace")]
-                profiler: state.profiler.clone(),
-            });
-        }
-    }
-
     pub fn device(&self) -> &Device {
         if let GraphicsSystemState::Ready(state) = &self.state {
             return &state.device;
@@ -522,66 +467,115 @@ impl GraphicsSystem {
         panic!("GraphicsSystem is not ready!");
     }
 
-    pub fn render_context(&mut self) -> &mut RenderContext {
-        self.context.as_mut().expect("Context must exist")
-    }
-
-    pub(crate) fn start_frame(&mut self) {
-        self.begin_frame(None, "Simulation", true);
-        if !matches!(self.state, GraphicsSystemState::Ready(_)) || self.context.is_none() {
+    /// Creates a new command encoder, required views (game, surface) and also creates a `RenderContext`.
+    /// Next, it sends out `graphics_system::events::CollectGpuWork` which collects the GPU work from all systems.
+    /// After that has been handled, the graphics finishes the frame on its own via a private event.
+    pub(crate) fn begin_frame(&mut self) {
+        self.device().poll(wgpu::wgt::PollType::Poll);
+        let GraphicsSystemState::Ready(state) = &mut self.state else {
+            error!("GraphicsSystem is not ready!");
             return;
-        }
-        self.ctx
-            .raise_event(geese::notify::flush().with(events::RunSimulation {}));
-        self.ctx
-            .raise_event(geese::notify::flush().with(events::FinishSimulation {}));
-        self.ctx
-            .raise_event(geese::notify::flush().with(events::AfterSimulation {}));
-    }
+        };
 
-    fn start_game_render(&mut self, _: &events::AfterSimulation) {
-        let ctx = self.context.take();
-        self.begin_frame(ctx, "Game render", true);
         self.ctx
             .raise_event(geese::notify::flush().with(events::PrepareRender {}));
-
         self.ctx.raise_event(
             geese::notify::flush()
                 .with(events::RecordGameRenderingCommands {})
                 .with(events::RecordInternalGameRenderingCommands {}),
         );
-        self.ctx
-            .raise_event(geese::notify::flush().with(events::RenderGame {}));
-        self.ctx
-            .raise_event(geese::notify::flush().with(events::GameRenderingDone {}));
-    }
-
-    fn start_display_game_render(&mut self, _: &events::GameRenderingDone) {
-        let ctx = self.context.take();
-        self.begin_frame(ctx, "Display game", false);
-
-        self.ctx
-            .raise_event(geese::notify::flush().with(events::DisplayGame {}));
-        self.ctx
-            .raise_event(geese::notify::flush().with(events::DisplayGameDone {}));
-    }
-
-    fn start_ui_render(&mut self, _: &events::DisplayGameDone) {
-        let ctx = self.context.take();
-        self.begin_frame(ctx, "UI render", false);
-
         self.ctx.raise_event(
             geese::notify::flush()
-                .with(geese::notify::flush().with(events::RecordUiRenderingCommands {}))
-                .with(geese::notify::flush().with(events::RecordInternalUiRenderingCommands {})),
+                .with(events::RecordUiRenderingCommands {})
+                .with(events::RecordInternalUiRenderingCommands {}),
         );
+
+        let window = self.ctx.get::<WindowSystem>().window_handle();
+
+        // always create a new encoder to ensure ordering
+        let encoder = state
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("Frame command encoder"),
+            });
+
+        let frame = match state.surface.get_current_texture() {
+            CurrentSurfaceTexture::Success(frame) => frame,
+            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => {
+                // Try again later
+                window.request_redraw();
+                error!("Surface got a timeout or is occluded. Try again later.");
+                return;
+            }
+            CurrentSurfaceTexture::Suboptimal(texture) => {
+                drop(texture);
+
+                state
+                    .surface
+                    .configure(&state.device, &state.surface_config);
+                window.request_redraw();
+                error!("Surface isnt optimal. Try again next frame.");
+                return;
+            }
+            CurrentSurfaceTexture::Outdated => {
+                state
+                    .surface
+                    .configure(&state.device, &state.surface_config);
+                window.request_redraw();
+                error!("The surface is outdated. Try again next frame.");
+                return;
+            }
+            CurrentSurfaceTexture::Validation => {
+                unreachable!("No error scope registered, so validation errors will panic")
+            }
+            CurrentSurfaceTexture::Lost => {
+                state.surface = state.instance.create_surface(window.clone()).unwrap();
+                state
+                    .surface
+                    .configure(&state.device, &state.surface_config);
+                window.request_redraw();
+                error!("The surface has been lost. Try again next frame.");
+                return;
+            }
+        };
+
+        let game_view = {
+            let asset_sys = self.ctx.get::<AssetSystem>();
+            let tex = asset_sys
+                .get(self.game_texture_handle.as_ref().unwrap())
+                .unwrap();
+            tex.view().clone()
+        };
+        let surface_view = {
+            frame.texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(Self::calculate_surface_view_format(
+                    &state.surface_config.format,
+                )),
+                ..Default::default()
+            })
+        };
+
+        self.context = Some(RenderContext {
+            device: state.device.clone(),
+            queue: state.queue.clone(),
+            frame,
+            game_view,
+            surface_view,
+            encoder,
+            #[cfg(feature = "trace")]
+            profiler: state.profiler.clone(),
+        });
+
+        let collector = GpuWorkCollector::default();
         self.ctx
-            .raise_event(geese::notify::flush().with(events::RenderUi {}));
+            .raise_event(geese::notify::flush().with(events::CollectGpuWork {
+                collector: collector.clone(),
+            }));
         self.ctx
-            .raise_event(geese::notify::flush().with(events::UiRenderingDone {}));
+            .raise_event(geese::notify::flush().with(events::AllGpuWorkCollected { collector }));
     }
 
-    fn finish_frame(&mut self, _: &events::UiRenderingDone) {
+    fn finish_frame(&mut self, event: &events::AllGpuWorkCollected) {
         if let GraphicsSystemState::Ready(state) = &mut self.state {
             let mut context = self.context.take().unwrap();
 
@@ -592,6 +586,10 @@ impl GraphicsSystem {
                 .expect("Nothing should lock the mutex now");
             #[cfg(feature = "trace")]
             prof_lock.resolve_queries(&mut context.encoder);
+
+            for record_gpu_work_fn in event.collector.drain() {
+                record_gpu_work_fn(&mut context);
+            }
 
             {
                 profiling::scope!("wgpu queue submit");
@@ -677,11 +675,7 @@ impl GeeseSystem for GraphicsSystem {
         .with::<WindowSystem>()
         .with::<Mut<AssetSystem>>();
 
-    const EVENT_HANDLERS: EventHandlers<Self> = event_handlers()
-        .with(Self::start_game_render)
-        .with(Self::start_display_game_render)
-        .with(Self::start_ui_render)
-        .with(Self::finish_frame);
+    const EVENT_HANDLERS: EventHandlers<Self> = event_handlers().with(Self::finish_frame);
 
     fn new(mut ctx: GeeseContextHandle<Self>) -> Self {
         Self {

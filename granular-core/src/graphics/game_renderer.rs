@@ -24,24 +24,31 @@ struct BackgroundParams {
     _pad: f32,
 }
 
-pub(crate) struct GameRenderer {
-    ctx: GeeseContextHandle<Self>,
-
-    display_shader_handle: AssetHandle<ShaderModule>,
+#[derive(Debug, Clone)]
+struct GpuResources {
     display_pipeline: RenderPipeline,
     params_bind_group: (BindGroup, BindGroupLayout),
     game_tex_bind_group: (BindGroup, BindGroupLayout),
+    display_params_buffer: wgpu::Buffer,
+
+    bg_pipeline: RenderPipeline,
+    bg_params_bind_group: (BindGroup, BindGroupLayout),
+    bg_params_buffer: wgpu::Buffer,
+}
+
+pub(crate) struct GameRenderer {
+    ctx: GeeseContextHandle<Self>,
+
+    gpu_data: GpuResources,
+
+    display_shader_handle: AssetHandle<ShaderModule>,
     bound_game_texture: TextureHandle,
     display_params: DisplayParams,
     display_params_bytes: [u8; size_of::<DisplayParams>()],
-    display_params_buffer: wgpu::Buffer,
 
     bg_shader_handle: AssetHandle<ShaderModule>,
-    bg_pipeline: RenderPipeline,
-    bg_params_bind_group: (BindGroup, BindGroupLayout),
     bg_params: BackgroundParams,
     bg_params_bytes: [u8; size_of::<BackgroundParams>()],
-    bg_params_buffer: wgpu::Buffer,
 }
 impl GameRenderer {
     /// Creates a new `DisplayParams` from a `RenderView`
@@ -69,12 +76,12 @@ impl GameRenderer {
         }
         let assets = self.ctx.get::<AssetSystem>();
         let texture = assets.get(&handle).expect("game render target must exist");
-        self.game_tex_bind_group.0 =
+        self.gpu_data.game_tex_bind_group.0 =
             graphics
                 .device()
                 .create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("GameRenderer resized game texture"),
-                    layout: &self.game_tex_bind_group.1,
+                    layout: &self.gpu_data.game_tex_bind_group.1,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
@@ -89,7 +96,7 @@ impl GameRenderer {
         self.bound_game_texture = handle;
     }
 
-    fn on_game_render_fully_done(&mut self, _: &crate::graphics::events::DisplayGame) {
+    fn on_collect_gpu_work(&mut self, event: &crate::graphics::events::CollectGpuWork) {
         self.refresh_game_texture_binding();
         let time = {
             self.ctx
@@ -98,99 +105,106 @@ impl GameRenderer {
                 .as_secs_f32()
         };
         let view = self.ctx.get::<Camera>().render_view();
-        let mut graphics_sys = self.ctx.get_mut::<GraphicsSystem>();
+        let graphics_sys = self.ctx.get_mut::<GraphicsSystem>();
         let surface_size = graphics_sys.get_surface_resolution();
-        let context = graphics_sys.render_context();
+        self.bg_params = BackgroundParams {
+            surface_size: Vec2::new(surface_size.width as f32, surface_size.height as f32),
+            time,
+            _pad: 0.0,
+        };
+        // Write back any changes to params into the buffer
+        let mut writer = UniformBuffer::new(&mut self.bg_params_bytes);
+        let _ = writer.write(&self.bg_params);
+        let bg_params_bytes_copy = self.bg_params_bytes;
+        self.display_params = Self::params(view);
+        // Write back any changes to params into the buffer
+        let mut writer = UniformBuffer::new(&mut self.display_params_bytes);
+        writer
+            .write(&self.display_params)
+            .expect("display uniform layout");
+        let display_params_bytes_copy = self.display_params_bytes;
 
-        {
-            self.bg_params = BackgroundParams {
-                surface_size: Vec2::new(surface_size.width as f32, surface_size.height as f32),
-                time,
-                _pad: 0.0,
-            };
-            // Write back any changes to params into the buffer
-            let mut writer = UniformBuffer::new(&mut self.bg_params_bytes);
-            let _ = writer.write(&self.bg_params);
-            context
-                .queue
-                .write_buffer(&self.bg_params_buffer, 0, &self.bg_params_bytes);
+        let gpu_data = self.gpu_data.clone();
 
-            #[cfg(feature = "trace")]
-            let prof = context.profiler.lock().unwrap();
-            #[cfg(feature = "trace")]
-            let mut profiler_scope =
-                prof.scope("GameRenderer background render", &mut context.encoder);
+        event.collector.push(move |context| {
+            {
+                context
+                    .queue
+                    .write_buffer(&gpu_data.bg_params_buffer, 0, &bg_params_bytes_copy);
 
-            let rpass_desc = wgpu::RenderPassDescriptor {
-                label: Some("GameRenderer background pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &context.view,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                    resolve_target: None,
-                })],
-                ..Default::default()
-            };
+                #[cfg(feature = "trace")]
+                let prof = context.profiler.lock().unwrap();
+                #[cfg(feature = "trace")]
+                let mut profiler_scope =
+                    prof.scope("GameRenderer background render", &mut context.encoder);
 
-            #[cfg(feature = "trace")]
-            let mut rpass = profiler_scope
-                .scoped_render_pass("GameRenderer background render pass", rpass_desc);
-            #[cfg(not(feature = "trace"))]
-            let mut rpass = context.encoder.begin_render_pass(&rpass_desc);
-            rpass.set_pipeline(&self.bg_pipeline);
-            rpass.set_bind_group(0, &self.bg_params_bind_group.0, &[]);
-            rpass.draw(0..6, 0..1);
-        }
-        {
-            self.display_params = Self::params(view);
-            // Write back any changes to params into the buffer
-            let mut writer = UniformBuffer::new(&mut self.display_params_bytes);
-            writer
-                .write(&self.display_params)
-                .expect("display uniform layout");
-            context
-                .queue
-                .write_buffer(&self.display_params_buffer, 0, &self.display_params_bytes);
+                let rpass_desc = wgpu::RenderPassDescriptor {
+                    label: Some("GameRenderer background pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &context.surface_view,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                        resolve_target: None,
+                    })],
+                    ..Default::default()
+                };
 
-            #[cfg(feature = "trace")]
-            let prof = context.profiler.lock().unwrap();
-            #[cfg(feature = "trace")]
-            let mut profiler_scope = prof.scope("GameRenderer render", &mut context.encoder);
+                #[cfg(feature = "trace")]
+                let mut rpass = profiler_scope
+                    .scoped_render_pass("GameRenderer background render pass", rpass_desc);
+                #[cfg(not(feature = "trace"))]
+                let mut rpass = context.encoder.begin_render_pass(&rpass_desc);
+                rpass.set_pipeline(&gpu_data.bg_pipeline);
+                rpass.set_bind_group(0, &gpu_data.bg_params_bind_group.0, &[]);
+                rpass.draw(0..6, 0..1);
+            }
+            {
+                context.queue.write_buffer(
+                    &gpu_data.display_params_buffer,
+                    0,
+                    &display_params_bytes_copy,
+                );
 
-            let rpass_desc = wgpu::RenderPassDescriptor {
-                label: Some("GameRenderer display pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &context.view,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                    resolve_target: None,
-                })],
-                ..Default::default()
-            };
+                #[cfg(feature = "trace")]
+                let prof = context.profiler.lock().unwrap();
+                #[cfg(feature = "trace")]
+                let mut profiler_scope = prof.scope("GameRenderer render", &mut context.encoder);
 
-            #[cfg(feature = "trace")]
-            let mut rpass =
-                profiler_scope.scoped_render_pass("GameRenderer display render pass", rpass_desc);
-            #[cfg(not(feature = "trace"))]
-            let mut rpass = context.encoder.begin_render_pass(&rpass_desc);
-            let viewport = view.game_viewport_surface_px;
-            rpass.set_scissor_rect(
-                viewport.origin.x,
-                viewport.origin.y,
-                viewport.size.x,
-                viewport.size.y,
-            );
-            rpass.set_pipeline(&self.display_pipeline);
-            rpass.set_bind_group(0, &self.params_bind_group.0, &[]);
-            rpass.set_bind_group(1, &self.game_tex_bind_group.0, &[]);
-            rpass.draw(0..6, 0..1);
-        }
+                let rpass_desc = wgpu::RenderPassDescriptor {
+                    label: Some("GameRenderer display pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &context.surface_view,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                        resolve_target: None,
+                    })],
+                    ..Default::default()
+                };
+
+                #[cfg(feature = "trace")]
+                let mut rpass = profiler_scope
+                    .scoped_render_pass("GameRenderer display render pass", rpass_desc);
+                #[cfg(not(feature = "trace"))]
+                let mut rpass = context.encoder.begin_render_pass(&rpass_desc);
+                let viewport = view.game_viewport_surface_px;
+                rpass.set_scissor_rect(
+                    viewport.origin.x,
+                    viewport.origin.y,
+                    viewport.size.x,
+                    viewport.size.y,
+                );
+                rpass.set_pipeline(&gpu_data.display_pipeline);
+                rpass.set_bind_group(0, &gpu_data.params_bind_group.0, &[]);
+                rpass.set_bind_group(1, &gpu_data.game_tex_bind_group.0, &[]);
+                rpass.draw(0..6, 0..1);
+            }
+        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -198,22 +212,22 @@ impl GameRenderer {
         let asset_sys = self.ctx.get::<AssetSystem>();
         if event.asset_id == **self.bg_shader_handle.id() {
             let graphics_sys = self.ctx.get::<GraphicsSystem>();
-            self.bg_pipeline = Self::create_render_pipeline(
+            self.gpu_data.bg_pipeline = Self::create_render_pipeline(
                 graphics_sys.device(),
                 "GameRenderer background render pipeline",
-                &[Some(&self.bg_params_bind_group.1)],
+                &[Some(&self.gpu_data.bg_params_bind_group.1)],
                 asset_sys.get(&self.bg_shader_handle).unwrap(),
                 graphics_sys.get_surface_view_format(),
             );
             debug!("reload background shader");
         } else if event.asset_id == **self.display_shader_handle.id() {
             let graphics_sys = self.ctx.get::<GraphicsSystem>();
-            self.display_pipeline = Self::create_render_pipeline(
+            self.gpu_data.display_pipeline = Self::create_render_pipeline(
                 graphics_sys.device(),
                 "GameRenderer display render pipeline",
                 &[
-                    Some(&self.params_bind_group.1),
-                    Some(&self.game_tex_bind_group.1),
+                    Some(&self.gpu_data.params_bind_group.1),
+                    Some(&self.gpu_data.game_tex_bind_group.1),
                 ],
                 asset_sys.get(&self.display_shader_handle).unwrap(),
                 graphics_sys.get_surface_view_format(),
@@ -273,11 +287,10 @@ impl GeeseSystem for GameRenderer {
         .with::<Mut<GraphicsSystem>>();
 
     #[cfg(target_arch = "wasm32")]
-    const EVENT_HANDLERS: EventHandlers<Self> =
-        event_handlers().with(Self::on_game_render_fully_done);
+    const EVENT_HANDLERS: EventHandlers<Self> = event_handlers().with(Self::on_collect_gpu_work);
     #[cfg(not(target_arch = "wasm32"))]
     const EVENT_HANDLERS: EventHandlers<Self> = event_handlers()
-        .with(Self::on_game_render_fully_done)
+        .with(Self::on_collect_gpu_work)
         .with(Self::on_assetchange);
 
     fn new(mut ctx: GeeseContextHandle<Self>) -> Self {
@@ -396,25 +409,30 @@ impl GeeseSystem for GameRenderer {
         );
 
         drop(graphics_sys);
+        let gpu_data = GpuResources {
+            display_pipeline,
+            params_bind_group,
+            game_tex_bind_group,
+            display_params_buffer,
+
+            bg_pipeline,
+            bg_params_bind_group,
+            bg_params_buffer,
+        };
 
         Self {
             ctx,
 
+            gpu_data,
+
             display_shader_handle,
-            display_pipeline,
-            params_bind_group,
-            game_tex_bind_group,
             bound_game_texture,
             display_params,
             display_params_bytes,
-            display_params_buffer,
 
             bg_shader_handle,
-            bg_pipeline,
-            bg_params_bind_group,
             bg_params,
             bg_params_bytes,
-            bg_params_buffer,
         }
     }
 }

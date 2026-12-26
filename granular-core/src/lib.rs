@@ -1,10 +1,11 @@
+#![recursion_limit = "256"]
+
 use glam::UVec2;
-use rustc_hash::FxHashMap as HashMap;
 use std::{
     marker::PhantomData,
     sync::{Arc, atomic::AtomicBool},
 };
-use web_time::{Duration, Instant};
+use web_time::Instant;
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
@@ -69,13 +70,27 @@ pub mod events {
             pub delta: f32,
         }
 
-        /// Gets sent out every T milliseconds
-        pub struct FixedTick<const N: u64>;
-        pub const FIXED_TICKS: [u64; 4] = [5000, 2500, 1000, 1];
-
-        /// A tick that ticks with the physics tickrate configured in the engine
+        /// Ticks, which run in the frequency defined by the HZ generic
+        pub struct FixedTick<const HZ: u64>;
+        pub const FIXED_TICKS: [u32; 6] = [5000, 2500, 1000, 60, 30, 15];
+        pub(crate) const DEFAULT_FIXED_TICK_MAX_STEPS: u32 = 8;
         pub struct PhysicsTick {
             pub delta: f32,
+        }
+
+        #[macro_export]
+        macro_rules! dispatch_fixed_tick {
+            ($ctx:expr, $hz:expr) => {
+                match $hz {
+                    5000 => $ctx.flush().with(events::timing::FixedTick::<5000>),
+                    2500 => $ctx.flush().with(events::timing::FixedTick::<2500>),
+                    1000 => $ctx.flush().with(events::timing::FixedTick::<1000>),
+                    60 => $ctx.flush().with(events::timing::FixedTick::<60>),
+                    30 => $ctx.flush().with(events::timing::FixedTick::<30>),
+                    15 => $ctx.flush().with(events::timing::FixedTick::<15>),
+                    _ => unreachable!("Unsupported tick frequency"),
+                }
+            };
         }
 
         // Emitted every frame and used to let things tick without the outer application seeing it
@@ -86,9 +101,6 @@ pub mod events {
         pub new_size: PhysicalSize<u32>,
     }
 }
-
-const DEFAULT_PHYSICS_HZ: u32 = 60;
-const DEFAULT_PHYSICS_MAX_STEPS: u32 = 8;
 
 enum CustomWinitEvent {
     GraphicsSystemInitialized { state: graphics::GraphicsState },
@@ -126,23 +138,18 @@ pub struct GranularEngine<AppSystem: GeeseSystem + std::fmt::Debug> {
     waiting_for_window_event: Arc<AtomicBool>,
     /// Current frame
     frame: u64,
-    /// When each FixedTick (in ms) last occured
-    last_fixedticks: HashMap<Duration, Instant>,
     last_tick: Instant,
     application: PhantomData<AppSystem>,
     last_handled_resize: Option<PhysicalSize<u32>>,
 
-    physics_stepper: FixedStepper,
+    fixed_tick_steppers: Vec<FixedStepper>,
+    physics_tickrate: u32,
 }
 #[profiling::all_functions]
 impl<AppSystem: GeeseSystem + std::fmt::Debug> GranularEngine<AppSystem> {
     // This game resolution is the size that the game renders at (<= display/ window size)
     pub fn new(game_resolution: UVec2) -> Self {
         let now = Instant::now();
-        let mut last_fixedticks = HashMap::default();
-        for fixed_tick in events::timing::FIXED_TICKS {
-            last_fixedticks.insert(Duration::from_millis(fixed_tick), now);
-        }
 
         let mut ctx = GeeseContext::default();
         ctx.flush()
@@ -159,6 +166,11 @@ impl<AppSystem: GeeseSystem + std::fmt::Debug> GranularEngine<AppSystem> {
         event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
         let proxy = event_loop.create_proxy();
 
+        let fixed_tick_steppers = events::timing::FIXED_TICKS
+            .iter()
+            .map(|t| FixedStepper::new(*t, events::timing::DEFAULT_FIXED_TICK_MAX_STEPS))
+            .collect();
+
         Self {
             ctx,
             game_resolution,
@@ -167,12 +179,12 @@ impl<AppSystem: GeeseSystem + std::fmt::Debug> GranularEngine<AppSystem> {
             state: EngineState::Uninitialized,
             waiting_for_window_event: Arc::new(AtomicBool::new(false)),
             frame: 0,
-            last_fixedticks,
             last_tick: now,
             application: PhantomData,
             last_handled_resize: None,
 
-            physics_stepper: FixedStepper::new(DEFAULT_PHYSICS_HZ, DEFAULT_PHYSICS_MAX_STEPS),
+            fixed_tick_steppers,
+            physics_tickrate: 60,
         }
     }
 
@@ -213,48 +225,20 @@ impl<AppSystem: GeeseSystem + std::fmt::Debug> GranularEngine<AppSystem> {
         self.ctx.get_mut::<InputSystem>().end_update();
         self.last_tick = now;
 
-        // Now, handle physics tick
-        let steps = self.physics_stepper.advance();
-        let phyiscs_delta = self.physics_stepper.delta();
-        for _ in 0..steps {
-            self.ctx.get_mut::<InputSystem>().begin_physics_tick();
-            self.ctx.flush().with(events::timing::PhysicsTick {
-                delta: phyiscs_delta,
-            });
-            self.ctx.get_mut::<InputSystem>().end_update();
-        }
+        // Now, handle fixed ticks
+        for stepper in &mut self.fixed_tick_steppers {
+            for _ in 0..stepper.advance() {
+                let hz = stepper.hz();
+                self.ctx.get_mut::<InputSystem>().begin_fixed_tick(hz);
+                dispatch_fixed_tick!(self.ctx, hz);
+                if hz == self.physics_tickrate {
+                    self.ctx.flush().with(events::timing::PhysicsTick {
+                        delta: stepper.delta(),
+                    });
+                }
 
-        // And finally, handle fixed ms ticks
-        for milliseconds in events::timing::FIXED_TICKS {
-            let tickrate = Duration::from_millis(milliseconds);
-            let last = self.last_fixedticks.get_mut(&tickrate).unwrap();
-            if now.duration_since(*last) < tickrate {
-                continue;
+                self.ctx.get_mut::<InputSystem>().end_update();
             }
-            *last = now;
-
-            self.ctx
-                .get_mut::<InputSystem>()
-                .begin_fixed_tick(milliseconds);
-            match milliseconds {
-                1 => {
-                    self.ctx.flush().with(events::timing::FixedTick::<1>);
-                }
-                16 => {
-                    self.ctx.flush().with(events::timing::FixedTick::<16>);
-                }
-                1000 => {
-                    self.ctx.flush().with(events::timing::FixedTick::<1000>);
-                }
-                2500 => {
-                    self.ctx.flush().with(events::timing::FixedTick::<2500>);
-                }
-                5000 => {
-                    self.ctx.flush().with(events::timing::FixedTick::<5000>);
-                }
-                _ => unreachable!("Unsupported fixed tick interval"),
-            }
-            self.ctx.get_mut::<InputSystem>().end_update();
         }
     }
 
@@ -277,11 +261,15 @@ impl<AppSystem: GeeseSystem + std::fmt::Debug> GranularEngine<AppSystem> {
     }
 
     pub fn set_physics_tickrate(&mut self, hz: u32) {
-        self.physics_stepper.set_hz(hz);
+        assert!(
+            events::timing::FIXED_TICKS.contains(&hz),
+            "Physics tickrate must be known at compile time"
+        );
+        self.physics_tickrate = hz;
     }
 
     pub fn physics_tickrate(&self) -> u32 {
-        self.physics_stepper.hz()
+        self.physics_tickrate
     }
 }
 #[profiling::all_functions]
@@ -342,7 +330,9 @@ impl<AppSystem: GeeseSystem + std::fmt::Debug> ApplicationHandler<CustomWinitEve
             CustomWinitEvent::InitDone => {
                 if self.state == EngineState::PreparingBeforeRun {
                     self.ctx.flush().with(events::Initialized {});
-                    self.physics_stepper.reset();
+                    for stepper in &mut self.fixed_tick_steppers {
+                        stepper.reset();
+                    }
                     self.state = EngineState::Running;
                 }
             }
@@ -402,7 +392,7 @@ impl<AppSystem: GeeseSystem + std::fmt::Debug> ApplicationHandler<CustomWinitEve
             }
             WindowEvent::RedrawRequested => {
                 let mut graphics_sys = self.ctx.get_mut::<GraphicsSystem>();
-                graphics_sys.start_frame();
+                graphics_sys.begin_frame();
             }
             WindowEvent::KeyboardInput {
                 event,

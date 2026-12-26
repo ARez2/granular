@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use fern::colors::{Color, ColoredLevelConfig};
 #[cfg(all(not(target_arch = "wasm32"), debug_assertions))]
 use granular::prelude::*;
@@ -84,7 +86,7 @@ impl Game {
             0.0,
             palette::named::RED,
             5.0,
-            2,
+            0,
             DrawSpace::World,
         );
 

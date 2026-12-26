@@ -136,8 +136,7 @@ impl InputSnapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum InputClock {
     Frame,
-    Physics,
-    Fixed(u64),
+    Fixed(u32),
 }
 
 pub struct InputSystem {
@@ -231,14 +230,9 @@ impl InputSystem {
         self.begin_clock(InputClock::Frame);
     }
 
-    /// Starts a physics clock
-    pub(crate) fn begin_physics_tick(&mut self) {
-        self.begin_clock(InputClock::Physics);
-    }
-
-    /// Starts the clock for a specific fixed-millisecond tick
-    pub(crate) fn begin_fixed_tick(&mut self, milliseconds: u64) {
-        self.begin_clock(InputClock::Fixed(milliseconds));
+    /// Starts the clock for a specific fixed-hertz tick
+    pub(crate) fn begin_fixed_tick(&mut self, hz: u32) {
+        self.begin_clock(InputClock::Fixed(hz));
     }
 
     /// Sets the clock as active and refreshes/ sets up the snapshot
@@ -354,7 +348,6 @@ impl GeeseSystem for InputSystem {
     fn new(ctx: geese::GeeseContextHandle<Self>) -> Self {
         let mut snapshots = HashMap::default();
         snapshots.insert(InputClock::Frame, InputSnapshot::default());
-        snapshots.insert(InputClock::Physics, InputSnapshot::default());
         for milliseconds in crate::events::timing::FIXED_TICKS {
             snapshots.insert(InputClock::Fixed(milliseconds), InputSnapshot::default());
         }

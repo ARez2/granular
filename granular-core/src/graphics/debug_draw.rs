@@ -172,7 +172,14 @@ impl DebugDraw {
         });
     }
 
-    fn on_record(&mut self, _: &crate::graphics::events::RecordInternalUiRenderingCommands) {
+    fn on_game_record(&mut self, _: &crate::graphics::events::RecordInternalGameRenderingCommands) {
+        self.dispatch_commands();
+    }
+    fn on_ui_record(&mut self, _: &crate::graphics::events::RecordInternalUiRenderingCommands) {
+        self.dispatch_commands();
+    }
+
+    fn dispatch_commands(&mut self) {
         let mut batch_renderer = self.ctx.get_mut::<BatchRenderer>();
 
         for cmd in &self.commands {
@@ -234,7 +241,9 @@ impl DebugDraw {
 }
 impl GeeseSystem for DebugDraw {
     const DEPENDENCIES: Dependencies = dependencies().with::<Mut<BatchRenderer>>();
-    const EVENT_HANDLERS: EventHandlers<Self> = event_handlers().with(Self::on_record);
+    const EVENT_HANDLERS: EventHandlers<Self> = event_handlers()
+        .with(Self::on_game_record)
+        .with(Self::on_ui_record);
 
     fn new(ctx: GeeseContextHandle<Self>) -> Self {
         Self {
