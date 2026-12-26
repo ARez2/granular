@@ -48,3 +48,4 @@ wgsl_preprocessor = { git = "ssh://git@github.com/ARez2/wgsl_preprocessor.git", 
 ] }
 strum = { version = "0.28.0", features = ["derive"] }
 num_enum = "0.7.6"
+wasm_sync = "0.1.2"

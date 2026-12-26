@@ -34,7 +34,7 @@ encase.workspace = true
 # Profiling
 profiling.workspace = true
 naga = { version = "30.0.1", features = ["wgsl-in"] }
-wasm_sync = "0.1.2"
+wasm_sync.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 notify = "6.1.1"

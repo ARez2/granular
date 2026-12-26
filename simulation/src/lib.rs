@@ -11,7 +11,7 @@ use rapier2d::dynamics::{RigidBodyBuilder, RigidBodyHandle};
 use rustc_hash::FxHashMap as HashMap;
 #[cfg(all(not(target_arch = "wasm32"), debug_assertions))]
 use std::path::PathBuf;
-use std::{borrow::Cow, fmt::Display, ops::Range};
+use std::{borrow::Cow, fmt::Display, ops::Range, sync::Arc};
 use wgpu::{Buffer, util::DeviceExt};
 use wgsl_preprocessor::include_file;
 
@@ -29,7 +29,6 @@ pub mod __macro_support {
     pub use strum;
 }
 
-const DEFAULT_SIM_TICKRATE: u32 = 30;
 pub const GRID_WIDTH: u32 = 128;
 pub const GRID_HEIGHT: u32 = 128;
 // Each cell gets one bit inside these integers
@@ -91,6 +90,8 @@ pub trait MaterialStruct:
 pub trait CellStruct:
     Sized
     + 'static
+    + Send
+    + Sync
     + Default
     + Clone
     + Copy
@@ -111,6 +112,7 @@ pub struct UserShaderInput {
     pub includes: Vec<wgsl_preprocessor::IncludedFile>,
 }
 
+#[derive(Debug, Clone)]
 struct SimulationPass {
     #[allow(unused)]
     name: String,
@@ -131,36 +133,13 @@ impl SimulationPass {
     }
 }
 
-/// A falling sand simulation framework. Call `init_simulation` ASAP to initialize the simulation! Otherwise it will not run!
-pub struct Simulation<N: MatName, M: MaterialStruct, C: CellStruct> {
-    ctx: GeeseContextHandle<Self>,
-    pub frame: u64,
-    stepper: FixedStepper,
-    // How many times the simulation stepped a nonzero amount of times in the update function
-    num_times_stepped: u32,
-    is_initialized: bool,
-
-    /// One simulation pixel will be `display_scale`-many pixels on screen
-    display_scale: f32,
-
-    /// Buffer which gets written from the CPU (and basically stores the GPU equivalent of Option<Cell>)
-    cells_cpu_buffer: Box<[MaybeCell<C>]>,
-    /// Stores which indices of `cells_cpu_buffer` have changed
-    cells_dirty_indices: Vec<usize>,
+#[derive(Debug, Clone)]
+struct SimulationGpuResources {
     /// GPU buffer into which `cells_cpu_buffer` will get uploaded
     cpu_to_gpu_buffer: wgpu::Buffer,
 
-    /// Shader which **must** contain a definition for `struct Material` and `struct Cell` (with those names)
-    user_definitions_shader: Option<UserShaderInput>,
-    /// Shader which processes all the cells
-    user_cell_process_shader: Option<UserShaderInput>,
-    /// Shader, which is run to display the sim
-    user_display_shader: Option<UserShaderInput>,
-
     /// Is initialized after the user calls init
     simulation_passes: Vec<SimulationPass>,
-    #[cfg(all(not(target_arch = "wasm32"), debug_assertions))]
-    shader_paths: Vec<PathBuf>,
     compute_pl_layout: Option<wgpu::PipelineLayout>,
 
     /// The shared bind group layout for the first bindgroup
@@ -176,9 +155,56 @@ pub struct Simulation<N: MatName, M: MaterialStruct, C: CellStruct> {
     /// The bindgroup that the user can provide for display etc.
     user_bind_group: Option<(wgpu::BindGroup, wgpu::BindGroupLayout)>,
 
-    params: shader_types::Params,
-    params_bytes: [u8; size_of::<shader_types::Params>()],
     params_buffer: wgpu::Buffer,
+    /// The GPU memory containing the materials
+    materials_ssbo: Buffer,
+
+    /// GPU storage for the RBCell's
+    rb_cells_buffer: wgpu::Buffer,
+    /// GPU storage for the RB's
+    rbs_buffer: wgpu::Buffer,
+    collision_data_buffer: wgpu::Buffer,
+    collision_readback_buffer: wgpu::Buffer,
+}
+
+struct SharedSimAccess<C: CellStruct> {
+    /// Buffer which gets written from the CPU (and basically stores the GPU equivalent of Option<Cell>)
+    cells_cpu_buffer: Box<[MaybeCell<C>]>,
+    /// Stores which indices of `cells_cpu_buffer` have changed
+    cells_dirty_indices: Vec<usize>,
+}
+
+/// A falling sand simulation framework. Call `init_simulation` ASAP to initialize the simulation! Otherwise it will not run!
+pub struct Simulation<N: MatName, M: MaterialStruct, C: CellStruct> {
+    ctx: GeeseContextHandle<Self>,
+    // How many times the simulation stepped a nonzero amount of times in the update function
+    num_times_stepped: u32,
+    is_initialized: bool,
+    num_queued_steps: u32,
+
+    gpu_data: SimulationGpuResources,
+
+    /// One simulation pixel will be `display_scale`-many pixels on screen
+    display_scale: f32,
+
+    shared: Arc<wasm_sync::RwLock<SharedSimAccess<C>>>,
+
+    /// Shader which **must** contain a definition for `struct Material` and `struct Cell` (with those names)
+    user_definitions_shader: Option<UserShaderInput>,
+    /// Shader which processes all the cells
+    user_cell_process_shader: Option<UserShaderInput>,
+    /// Shader, which is run to display the sim
+    user_display_shader: Option<UserShaderInput>,
+
+    /// Collected as paths to all parts (including user shaders) which form the main compute shader
+    /// Mainly used for change detection and then reloading.
+    #[cfg(all(not(target_arch = "wasm32"), debug_assertions))]
+    shader_paths: Vec<PathBuf>,
+
+    params: shader_types::Params,
+    params_alignment: u64,
+    params_stride: u64,
+    params_bytes: [u8; size_of::<shader_types::Params>()],
 
     /// The handle to the texture which stores the color output of the simulation
     display_tex_handle: AssetHandle<TextureBundle>,
@@ -189,229 +215,269 @@ pub struct Simulation<N: MatName, M: MaterialStruct, C: CellStruct> {
     material_names: HashMap<N, usize>,
     /// Contains the materials, like they would be laid out in GPU memory
     materials: Vec<Option<M>>,
-    /// The GPU memory containing the materials
-    materials_ssbo: Buffer,
 
     /// The wrapper around Rapier2D
     physics: SimPhysics,
     // Size of total nr cells
     rb_cells_cpu: Box<[RBCell<C>]>,
-    /// GPU storage for the RBCell's
-    rb_cells_buffer: wgpu::Buffer,
+
     rb_cells_dirty_range: Range<usize>,
     /// CPU side storage of the GPU representation of Rigidbodies
     rbs: Vec<RB>,
-    /// GPU storage for the RB's
-    rbs_buffer: wgpu::Buffer,
     /// Maps a rapier RigidBodyHandle to an index into rbs
     rapier_rb_to_sim_rb: HashMap<RigidBodyHandle, usize>,
     /// Maps an index into rbs to a rapier RigidBodyHandle
     sim_rb_to_rapier_rb: HashMap<usize, RigidBodyHandle>,
-    collision_data_buffer: wgpu::Buffer,
-    collision_readback_buffer: wgpu::Buffer,
     collision_readback_running: bool,
     debugdraw_colliders: bool,
 }
 impl<N: MatName, M: MaterialStruct, C: CellStruct> Simulation<N, M, C> {
-    fn update(&mut self, _: &granular_core::graphics::events::RunSimulation) {
+    fn update(&mut self, _: &granular_core::events::timing::FixedTick<120>) {
         if !self.is_initialized {
             return;
         }
-        let mut graphics_sys = self.ctx.get_mut::<GraphicsSystem>();
-        let context = graphics_sys.render_context();
 
-        let steps = self.stepper.advance();
-        if steps == 0 {
-            return;
-        }
+        self.num_queued_steps += 1;
 
-        for _ in 0..steps {
-            #[cfg(feature = "trace")]
-            profiling::scope!("simulation step");
+        // if !self.collision_readback_running && self.num_times_stepped > 0 {
+        //     context.encoder.copy_buffer_to_buffer(
+        //         &self.collision_data_buffer,
+        //         0,
+        //         &self.collision_readback_buffer,
+        //         0,
+        //         self.collision_readback_buffer.size(),
+        //     );
+        // }
 
-            let mut sim_encoder =
-                context
-                    .device
-                    .create_command_encoder(&wgpu::wgt::CommandEncoderDescriptor {
-                        label: Some("simulation step encoder"),
-                    });
-
-            for pass in &self.simulation_passes {
-                #[cfg(feature = "trace")]
-                profiling::scope!(&pass.name);
-
-                #[cfg(feature = "trace")]
-                let mut compute_pass = profiler_scope.scoped_compute_pass(pass.name);
-                #[cfg(not(feature = "trace"))]
-                let mut compute_pass =
-                    sim_encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some(&pass.name),
-                        timestamp_writes: None,
-                    });
-                compute_pass.set_pipeline(&pass.pipeline);
-                if self.frame.is_multiple_of(2) {
-                    compute_pass.set_bind_group(0, &self.sim_bind_group1_a, &[]);
-                } else {
-                    compute_pass.set_bind_group(0, &self.sim_bind_group1_b, &[]);
-                }
-                compute_pass.set_bind_group(1, &self.sim_bind_group2.0, &[]);
-                if let Some(user_bg) = &self.user_bind_group {
-                    compute_pass.set_bind_group(2, &user_bg.0, &[]);
-                }
-                compute_pass.set_bind_group(4, &self.debug_bind_group.0, &[]);
-                compute_pass.dispatch_workgroups(
-                    pass.dispatch_size.0,
-                    pass.dispatch_size.1,
-                    pass.dispatch_size.2,
-                );
-            }
-
-            self.params.tick = self.frame as u32;
-            let mut writer = UniformBuffer::new(&mut self.params_bytes);
-            let _ = writer.write(&self.params);
-            context
-                .queue
-                .write_buffer(&self.params_buffer, 0, &self.params_bytes);
-
-            context.queue.submit(Some(sim_encoder.finish()));
-
-            self.frame += 1;
-        }
-
-        if !self.collision_readback_running && self.num_times_stepped > 0 {
-            context.encoder.copy_buffer_to_buffer(
-                &self.collision_data_buffer,
-                0,
-                &self.collision_readback_buffer,
-                0,
-                self.collision_readback_buffer.size(),
-            );
-        }
-        drop(graphics_sys);
-
-        if !self.collision_readback_running && self.num_times_stepped > 0 {
-            let mut future_exec = self.ctx.get_mut::<FutureExecutor>();
-            let staging = self.collision_readback_buffer.clone();
-            let rbs_snapshot = self.rbs.clone();
-            let (tx, rx) = futures_channel::oneshot::channel();
-            staging
-                .slice(..)
-                .map_async(wgpu::MapMode::Read, move |result| {
-                    let _ = tx.send(result);
-                });
-            future_exec.spawn(async move {
-                let result = rx.await.expect("Mapping callback dropped");
-                CollisionReadback {
-                    result,
-                    rbs_snapshot,
-                }
-            });
-            drop(future_exec);
-            self.collision_readback_running = true;
-        }
+        // if !self.collision_readback_running && self.num_times_stepped > 0 {
+        //     let mut future_exec = self.ctx.get_mut::<FutureExecutor>();
+        //     let staging = self.collision_readback_buffer.clone();
+        //     let rbs_snapshot = self.rbs.clone();
+        //     let (tx, rx) = futures_channel::oneshot::channel();
+        //     staging
+        //         .slice(..)
+        //         .map_async(wgpu::MapMode::Read, move |result| {
+        //             let _ = tx.send(result);
+        //         });
+        //     future_exec.spawn(async move {
+        //         let result = rx.await.expect("Mapping callback dropped");
+        //         CollisionReadback {
+        //             result,
+        //             rbs_snapshot,
+        //         }
+        //     });
+        //     drop(future_exec);
+        //     self.collision_readback_running = true;
+        // }
 
         self.num_times_stepped += 1;
     }
 
-    fn after_update(&mut self, _: &granular_core::graphics::events::FinishSimulation) {
-        if self.collision_readback_running {
-            self.collision_readback_buffer.unmap();
-            self.collision_readback_running = false;
+    // fn after_update(&mut self, _: &granular_core::graphics::events::FinishSimulation) {
+    //     if self.collision_readback_running {
+    //         self.collision_readback_buffer.unmap();
+    //         self.collision_readback_running = false;
+    //     }
+    // }
+
+    fn on_collect_gpu_work(&mut self, event: &crate::graphics::events::CollectGpuWork) {
+        // gpu data, do steps
+        // render
+        if self.num_queued_steps == 0 {
+            return;
+        }
+
+        let default_mat = M::default();
+        let mut materials_buffer = encase::StorageBuffer::new(Vec::<u8>::new());
+        let mats = self
+            .materials
+            .clone()
+            .iter_mut()
+            .map(|v| {
+                if v.is_none() {
+                    default_mat.clone()
+                } else {
+                    v.clone().unwrap()
+                }
+            })
+            .collect::<Vec<M>>();
+        let _ = materials_buffer.write(&mats);
+
+        // Now clone all wgpu handles
+        let gpu_data = self.gpu_data.clone();
+        let shared_clone = self.shared.clone();
+
+        // this is the size that the dynamic-offset params buffer needs to have this time
+        // (since that varies based on self.num_queued_steps)
+        let params_buffer_size = self.params_stride as usize * self.num_queued_steps as usize;
+        // the buffer data for all the params of each queued update step
+        let mut params_buffer_bytes = vec![0u8; params_buffer_size];
+        // buffer data for 1x Params (gets reused and then written into params_buffer_bytes in the loop)
+        let mut one_params_bytes: [u8; size_of::<shader_types::Params>()] =
+            [0; size_of::<shader_types::Params>()];
+        // to be used inside the collector closure
+        let starting_simulation_frame = self.params.tick;
+        // Now "simulate" the upcoming values for Params and write them into the params dynamic-offset buffer
+        for i in 0..self.num_queued_steps {
+            // do other param updating here
+            let mut writer = UniformBuffer::new(&mut one_params_bytes);
+            let _ = writer.write(&self.params);
+            let offset = i as usize * self.params_stride as usize;
+            params_buffer_bytes[offset..offset + one_params_bytes.len()]
+                .copy_from_slice(&one_params_bytes);
+            self.params.tick += 1;
+        }
+        // variable which can be moved inside the collector closure
+        let steps_queued = self.num_queued_steps;
+        assert_eq!(
+            starting_simulation_frame + self.num_queued_steps,
+            self.params.tick
+        );
+        let params_stride = self.params_stride as u32;
+        self.num_queued_steps = 0;
+
+        event.collector.push(move |context| {
+            // Updates the GPU-side materials buffer with the CPU data
+            context
+                .queue
+                .write_buffer(&gpu_data.materials_ssbo, 0, &materials_buffer.into_inner());
+            // Writes all the instances of Params (for each next queued step) into the shared dynamic-offset buffer
+            context
+                .queue
+                .write_buffer(&gpu_data.params_buffer, 0, &params_buffer_bytes);
+
+            let shared_lock = shared_clone.read().unwrap();
+            if !shared_lock.cells_dirty_indices.is_empty() {
+                let mut staging = context
+                    .queue
+                    .write_buffer_with(
+                        &gpu_data.cpu_to_gpu_buffer,
+                        0,
+                        shared_lock.cells_cpu_buffer.size(),
+                    )
+                    .expect("Invalid buffer write");
+
+                encase::StorageBuffer::new(EncaseStaging(&mut staging))
+                    .write(shared_lock.cells_cpu_buffer.as_ref())
+                    .expect("encase serialization failed");
+
+                drop(shared_lock);
+                let mut shared_lock = shared_clone.write().unwrap();
+                let indices: Vec<usize> = std::mem::take(&mut shared_lock.cells_dirty_indices);
+                for idx in indices {
+                    // set is_some to false
+                    shared_lock.cells_cpu_buffer[idx].flags &= !MAYBECELL_FLAG_IS_SOME;
+                }
+                drop(shared_lock);
+            } else {
+                drop(shared_lock);
+            }
+
+            let mut current_simulation_frame = starting_simulation_frame;
+            for step in 0..steps_queued {
+                #[cfg(feature = "trace")]
+                profiling::scope!("simulation step");
+
+                // offset of this step's Params in the shared dynamic-offset params buffer
+                let dynamic_params_offset = step * params_stride;
+
+                for pass in &gpu_data.simulation_passes {
+                    #[cfg(feature = "trace")]
+                    profiling::scope!(&pass.name);
+
+                    #[cfg(feature = "trace")]
+                    let mut compute_pass = profiler_scope.scoped_compute_pass(pass.name);
+                    #[cfg(not(feature = "trace"))]
+                    let mut compute_pass =
+                        context
+                            .encoder
+                            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some(&pass.name),
+                                timestamp_writes: None,
+                            });
+                    compute_pass.set_pipeline(&pass.pipeline);
+                    if current_simulation_frame.is_multiple_of(2) {
+                        compute_pass.set_bind_group(
+                            0,
+                            &gpu_data.sim_bind_group1_a,
+                            &[dynamic_params_offset],
+                        );
+                    } else {
+                        compute_pass.set_bind_group(
+                            0,
+                            &gpu_data.sim_bind_group1_b,
+                            &[dynamic_params_offset],
+                        );
+                    }
+                    compute_pass.set_bind_group(1, &gpu_data.sim_bind_group2.0, &[]);
+                    if let Some(user_bg) = &gpu_data.user_bind_group {
+                        compute_pass.set_bind_group(2, &user_bg.0, &[]);
+                    }
+                    compute_pass.set_bind_group(4, &gpu_data.debug_bind_group.0, &[]);
+                    compute_pass.dispatch_workgroups(
+                        pass.dispatch_size.0,
+                        pass.dispatch_size.1,
+                        pass.dispatch_size.2,
+                    );
+                }
+
+                current_simulation_frame += 1;
+            }
+        });
+
+        {
+
+            // {
+            //     // Write updated Rigidbody transforms to the sim buffer
+            //     let mut staging = context
+            //         .queue
+            //         .write_buffer_with(&self.rbs_buffer, 0, self.rbs.size())
+            //         .expect("Invalid buffer write");
+            //     encase::StorageBuffer::new(EncaseStaging(&mut staging))
+            //         .write(&self.rbs)
+            //         .expect("encase serialization failed");
+            // }
+            // if !self.rb_cells_dirty_range.is_empty() {
+            //     let dirty = &self.rb_cells_cpu[self.rb_cells_dirty_range.clone()];
+            //     let offset_bytes = self.rb_cells_cpu[0..self.rb_cells_dirty_range.start].size();
+            //     let size_bytes = dirty.size();
+
+            //     let mut staging = context
+            //         .queue
+            //         .write_buffer_with(&self.rb_cells_buffer, offset_bytes.get(), size_bytes)
+            //         .expect("Invalid buffer write");
+
+            //     encase::StorageBuffer::new(EncaseStaging(&mut staging))
+            //         .write(dirty)
+            //         .expect("encase serialization failed");
+            //     self.rb_cells_dirty_range = Range::default();
+            // }
         }
     }
 
     fn on_game_render(&mut self, _: &graphics::events::RecordGameRenderingCommands) {
-        {
-            let mut graphics_sys = self.ctx.get_mut::<GraphicsSystem>();
-            let context = graphics_sys.render_context();
-            {
-                let default_mat = M::default();
-                let mut materials_buffer = encase::StorageBuffer::new(Vec::<u8>::new());
-                let mats = self
-                    .materials
-                    .clone()
-                    .iter_mut()
-                    .map(|v| {
-                        if v.is_none() {
-                            default_mat.clone()
-                        } else {
-                            v.clone().unwrap()
-                        }
-                    })
-                    .collect::<Vec<M>>();
-                let _ = materials_buffer.write(&mats);
-                context
-                    .queue
-                    .write_buffer(&self.materials_ssbo, 0, &materials_buffer.into_inner());
-            }
-
-            if !self.cells_dirty_indices.is_empty() {
-                let mut staging = context
-                    .queue
-                    .write_buffer_with(&self.cpu_to_gpu_buffer, 0, self.cells_cpu_buffer.size())
-                    .expect("Invalid buffer write");
-
-                encase::StorageBuffer::new(EncaseStaging(&mut staging))
-                    .write(self.cells_cpu_buffer.as_ref())
-                    .expect("encase serialization failed");
-
-                for idx in &self.cells_dirty_indices {
-                    // set is_some to false
-                    self.cells_cpu_buffer[*idx].flags &= !MAYBECELL_FLAG_IS_SOME;
-                }
-                self.cells_dirty_indices.clear();
-            }
-            {
-                // Write updated Rigidbody transforms to the sim buffer
-                let mut staging = context
-                    .queue
-                    .write_buffer_with(&self.rbs_buffer, 0, self.rbs.size())
-                    .expect("Invalid buffer write");
-                encase::StorageBuffer::new(EncaseStaging(&mut staging))
-                    .write(&self.rbs)
-                    .expect("encase serialization failed");
-            }
-            if !self.rb_cells_dirty_range.is_empty() {
-                let dirty = &self.rb_cells_cpu[self.rb_cells_dirty_range.clone()];
-                let offset_bytes = self.rb_cells_cpu[0..self.rb_cells_dirty_range.start].size();
-                let size_bytes = dirty.size();
-
-                let mut staging = context
-                    .queue
-                    .write_buffer_with(&self.rb_cells_buffer, offset_bytes.get(), size_bytes)
-                    .expect("Invalid buffer write");
-
-                encase::StorageBuffer::new(EncaseStaging(&mut staging))
-                    .write(dirty)
-                    .expect("encase serialization failed");
-                self.rb_cells_dirty_range = Range::default();
-            }
-        }
-
-        {
-            let mut renderer = self.ctx.get_mut::<BatchRenderer>();
-            let size = Vec2::new(GRID_WIDTH as f32, GRID_HEIGHT as f32) * self.display_scale;
-            renderer.draw_quad_with_bottomleft(
-                Vec2::ZERO,
-                size,
-                0.0,
-                palette::named::WHITE,
-                QuadTex::Texture(self.display_tex_handle.clone()),
-                -10,
-                DrawSpace::World,
-            );
-            renderer.mark_quad_texture_dirty(self.display_tex_handle.clone());
-            renderer.draw_quad_with_bottomleft(
-                Vec2::ZERO,
-                size,
-                0.0,
-                palette::named::WHITE,
-                QuadTex::Texture(self.debug_tex_handle.clone()),
-                -9,
-                DrawSpace::World,
-            );
-            renderer.mark_quad_texture_dirty(self.debug_tex_handle.clone());
-        }
+        let mut renderer = self.ctx.get_mut::<BatchRenderer>();
+        let size = Vec2::new(GRID_WIDTH as f32, GRID_HEIGHT as f32) * self.display_scale;
+        renderer.draw_quad_with_bottomleft(
+            Vec2::ZERO,
+            size,
+            0.0,
+            palette::named::WHITE,
+            QuadTex::Texture(self.display_tex_handle.clone()),
+            -10,
+            DrawSpace::World,
+        );
+        renderer.mark_quad_texture_dirty(self.display_tex_handle.clone());
+        renderer.draw_quad_with_bottomleft(
+            Vec2::ZERO,
+            size,
+            0.0,
+            palette::named::WHITE,
+            QuadTex::Texture(self.debug_tex_handle.clone()),
+            -9,
+            DrawSpace::World,
+        );
+        renderer.mark_quad_texture_dirty(self.debug_tex_handle.clone());
     }
 
     fn on_collision_buffer_map(
@@ -421,123 +487,123 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> Simulation<N, M, C> {
         if !self.is_initialized || !self.collision_readback_running {
             return;
         }
-        if let Err(e) = &event.0.result {
-            error!("Error while mapping collision readback buffer: {}", e);
-            self.collision_readback_buffer.unmap();
-            self.collision_readback_running = false;
-            return;
-        }
+        // if let Err(e) = &event.0.result {
+        //     error!("Error while mapping collision readback buffer: {}", e);
+        //     self.collision_readback_buffer.unmap();
+        //     self.collision_readback_running = false;
+        //     return;
+        // }
 
-        let no_rbs = event.0.rbs_snapshot.is_empty();
-        let (world_voxels, rb_voxels) = {
-            let mapped = self.collision_readback_buffer.slice(..).get_mapped_range();
-            if let Err(e) = mapped {
-                error!("Error while mapping collision readback buffer: {}", e);
-                self.collision_readback_buffer.unmap();
-                self.collision_readback_running = false;
-                return;
-            }
-            let mapped = mapped.unwrap();
+        // let no_rbs = event.0.rbs_snapshot.is_empty();
+        // let (world_voxels, rb_voxels) = {
+        //     let mapped = self.collision_readback_buffer.slice(..).get_mapped_range();
+        //     if let Err(e) = mapped {
+        //         error!("Error while mapping collision readback buffer: {}", e);
+        //         self.collision_readback_buffer.unmap();
+        //         self.collision_readback_running = false;
+        //         return;
+        //     }
+        //     let mapped = mapped.unwrap();
 
-            let rbs = &event.0.rbs_snapshot;
+        //     let rbs = &event.0.rbs_snapshot;
 
-            let mut world_voxels: Vec<IVec2> = Vec::new();
-            let mut rb_voxels: Vec<Vec<(IVec2, f32)>> =
-                (0..rbs.len()).map(|_| Vec::new()).collect();
+        //     let mut world_voxels: Vec<IVec2> = Vec::new();
+        //     let mut rb_voxels: Vec<Vec<(IVec2, f32)>> =
+        //         (0..rbs.len()).map(|_| Vec::new()).collect();
 
-            let mut current_rb_index = 0usize;
-            let (chunks, remainder) = mapped.as_chunks::<4>();
-            assert!(remainder.is_empty());
+        //     let mut current_rb_index = 0usize;
+        //     let (chunks, remainder) = mapped.as_chunks::<4>();
+        //     assert!(remainder.is_empty());
 
-            for (word_idx, bytes) in chunks.iter().enumerate() {
-                let mut bits = u32::from_le_bytes(*bytes);
+        //     for (word_idx, bytes) in chunks.iter().enumerate() {
+        //         let mut bits = u32::from_le_bytes(*bytes);
 
-                if word_idx < NUM_COLLISION_INTEGERS as usize {
-                    // World mask: bit index -> world grid position.
-                    while bits != 0 {
-                        let bit = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
+        //         if word_idx < NUM_COLLISION_INTEGERS as usize {
+        //             // World mask: bit index -> world grid position.
+        //             while bits != 0 {
+        //                 let bit = bits.trailing_zeros() as usize;
+        //                 bits &= bits - 1;
 
-                        let cell_idx = word_idx * 32 + bit;
-                        // Ignore padding bits in the final world word.
-                        if cell_idx >= Self::total_nr_cells() {
-                            break;
-                        }
-                        let x = cell_idx % GRID_WIDTH as usize;
-                        let y = cell_idx / GRID_WIDTH as usize;
-                        world_voxels.push(IVec2::new(x as i32, y as i32));
-                    }
-                } else {
-                    if no_rbs {
-                        break;
-                    }
+        //                 let cell_idx = word_idx * 32 + bit;
+        //                 // Ignore padding bits in the final world word.
+        //                 if cell_idx >= Self::total_nr_cells() {
+        //                     break;
+        //                 }
+        //                 let x = cell_idx % GRID_WIDTH as usize;
+        //                 let y = cell_idx / GRID_WIDTH as usize;
+        //                 world_voxels.push(IVec2::new(x as i32, y as i32));
+        //             }
+        //         } else {
+        //             if no_rbs {
+        //                 break;
+        //             }
 
-                    // RB mask: bit index -> global rb_cells index.
-                    let rb_word_idx = word_idx - NUM_COLLISION_INTEGERS as usize;
+        //             // RB mask: bit index -> global rb_cells index.
+        //             let rb_word_idx = word_idx - NUM_COLLISION_INTEGERS as usize;
 
-                    while bits != 0 {
-                        let bit = bits.trailing_zeros() as usize;
-                        let cell_idx = rb_word_idx * 32 + bit;
-                        bits &= bits - 1;
+        //             while bits != 0 {
+        //                 let bit = bits.trailing_zeros() as usize;
+        //                 let cell_idx = rb_word_idx * 32 + bit;
+        //                 bits &= bits - 1;
 
-                        // Advance to the body whose range could contain this cell.
-                        while current_rb_index < rbs.len()
-                            && cell_idx >= rbs[current_rb_index].rbcells_end as usize
-                        {
-                            current_rb_index += 1;
-                        }
+        //                 // Advance to the body whose range could contain this cell.
+        //                 while current_rb_index < rbs.len()
+        //                     && cell_idx >= rbs[current_rb_index].rbcells_end as usize
+        //                 {
+        //                     current_rb_index += 1;
+        //                 }
 
-                        if current_rb_index == rbs.len() {
-                            break;
-                        }
+        //                 if current_rb_index == rbs.len() {
+        //                     break;
+        //                 }
 
-                        let rb = &rbs[current_rb_index];
-                        // Skip gaps between allocated body ranges, if any.
-                        if cell_idx < rb.rbcells_start as usize {
-                            continue;
-                        }
-                        let pos = self.rb_cells_cpu[cell_idx].rb_local_pos;
-                        let matname: N = self.rb_cells_cpu[cell_idx]
-                            .inner_cell
-                            .material_name()
-                            .into();
-                        let mat_idx = self.material_names[&matname];
-                        let material = self.materials[mat_idx].as_ref();
+        //                 let rb = &rbs[current_rb_index];
+        //                 // Skip gaps between allocated body ranges, if any.
+        //                 if cell_idx < rb.rbcells_start as usize {
+        //                     continue;
+        //                 }
+        //                 let pos = self.rb_cells_cpu[cell_idx].rb_local_pos;
+        //                 let matname: N = self.rb_cells_cpu[cell_idx]
+        //                     .inner_cell
+        //                     .material_name()
+        //                     .into();
+        //                 let mat_idx = self.material_names[&matname];
+        //                 let material = self.materials[mat_idx].as_ref();
 
-                        let density = if let Some(mat) = material {
-                            mat.density()
-                        } else {
-                            error!(
-                                "Did not find a material for material name {mat_idx}! Make sure to register the material before via `add_material`."
-                            );
-                            0.0
-                        };
-                        rb_voxels[current_rb_index].push((pos, density));
-                    }
-                }
-            }
+        //                 let density = if let Some(mat) = material {
+        //                     mat.density()
+        //                 } else {
+        //                     error!(
+        //                         "Did not find a material for material name {mat_idx}! Make sure to register the material before via `add_material`."
+        //                     );
+        //                     0.0
+        //                 };
+        //                 rb_voxels[current_rb_index].push((pos, density));
+        //             }
+        //         }
+        //     }
 
-            (world_voxels, rb_voxels)
-        };
-        debug!("Unmap colbuffer");
-        self.collision_readback_buffer.unmap();
-        self.physics.update_world_collider(world_voxels);
+        //     (world_voxels, rb_voxels)
+        // };
+        // debug!("Unmap colbuffer");
+        // self.collision_readback_buffer.unmap();
+        // self.physics.update_world_collider(world_voxels);
 
-        if !no_rbs {
-            for (idx, voxels) in rb_voxels.into_iter().enumerate() {
-                let rb_handle = self.sim_rb_to_rapier_rb[&idx];
-                if voxels.is_empty() {
-                    trace!(
-                        "Frame: {}, RB {idx} had zero colliders after simulation updated his colliders. Removing from simulation...",
-                        self.frame
-                    );
-                    // self.remove_rigidbody(rb_handle);
-                } else {
-                    // let _ = self.physics.update_rb_collider(rb_handle, &voxels);
-                }
-            }
-        }
-        self.collision_readback_running = false;
+        // if !no_rbs {
+        //     for (idx, voxels) in rb_voxels.into_iter().enumerate() {
+        //         let rb_handle = self.sim_rb_to_rapier_rb[&idx];
+        //         if voxels.is_empty() {
+        //             trace!(
+        //                 "Frame: {}, RB {idx} had zero colliders after simulation updated his colliders. Removing from simulation...",
+        //                 self.frame
+        //             );
+        //             // self.remove_rigidbody(rb_handle);
+        //         } else {
+        //             // let _ = self.physics.update_rb_collider(rb_handle, &voxels);
+        //         }
+        //     }
+        // }
+        // self.collision_readback_running = false;
     }
 
     pub fn update_rb_force(&mut self, delta: Vec2) {
@@ -624,9 +690,9 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> Simulation<N, M, C> {
         self.user_definitions_shader = Some(definitions_shader);
         self.user_cell_process_shader = Some(cell_process_shader);
         self.user_display_shader = Some(display_shader);
-        self.user_bind_group = Some(bindgroup);
+        self.gpu_data.user_bind_group = Some(bindgroup);
         self.rebuild_pipelines();
-        self.stepper.reset();
+        self.num_queued_steps = 0;
         self.is_initialized = true;
     }
 
@@ -668,9 +734,10 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> Simulation<N, M, C> {
 
     pub fn set_cell(&mut self, pos: IVec2, cell: C) {
         let idx = self.pos_to_idx(pos);
-        self.cells_cpu_buffer[idx].inner_cell = cell;
-        self.cells_cpu_buffer[idx].flags = MAYBECELL_FLAG_IS_SOME;
-        self.cells_dirty_indices.push(idx);
+        let mut lock = self.shared.write().unwrap();
+        lock.cells_cpu_buffer[idx].inner_cell = cell;
+        lock.cells_cpu_buffer[idx].flags = MAYBECELL_FLAG_IS_SOME;
+        lock.cells_dirty_indices.push(idx);
     }
 
     #[cfg(all(not(target_arch = "wasm32"), debug_assertions))]
@@ -683,18 +750,18 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> Simulation<N, M, C> {
     }
 
     fn rebuild_pipelines(&mut self) {
-        self.compute_pl_layout = Some(
+        self.gpu_data.compute_pl_layout = Some(
             self.ctx
                 .get::<GraphicsSystem>()
                 .device()
                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("compute pipeline layout"),
                     bind_group_layouts: &[
-                        Some(&self.sim_bgl_a_b),
-                        Some(&self.sim_bind_group2.1),
-                        self.user_bind_group.as_ref().map(|v| &v.1),
+                        Some(&self.gpu_data.sim_bgl_a_b),
+                        Some(&self.gpu_data.sim_bind_group2.1),
+                        self.gpu_data.user_bind_group.as_ref().map(|v| &v.1),
                         None,
-                        Some(&self.debug_bind_group.1),
+                        Some(&self.gpu_data.debug_bind_group.1),
                     ],
                     immediate_size: 0,
                 }),
@@ -933,9 +1000,9 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> Simulation<N, M, C> {
             label: Some("Simulation main compute shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(full_shader_source)),
         });
-        self.simulation_passes = Self::create_simulation_passes(
+        self.gpu_data.simulation_passes = Self::create_simulation_passes(
             device,
-            self.compute_pl_layout.as_ref().unwrap(),
+            self.gpu_data.compute_pl_layout.as_ref().unwrap(),
             &shader_module,
         )
     }
@@ -1166,6 +1233,14 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> Simulation<N, M, C> {
         self.physics.remove_rigidbody(rb_handle);
         self.sim_rb_to_rapier_rb.remove(&idx);
     }
+
+    const SHARED_EVENT_HANDLERS: EventHandlers<Self> = event_handlers()
+        .with(Self::update)
+        .with(Self::on_collect_gpu_work)
+        .with(Self::on_game_render)
+        .with(Self::on_display_game_render)
+        .with(Self::on_collision_buffer_map)
+        .with(Self::fixed_step);
 }
 impl<N: MatName, M: MaterialStruct, C: CellStruct> GeeseSystem for Simulation<N, M, C> {
     const DEPENDENCIES: Dependencies = dependencies()
@@ -1178,22 +1253,10 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> GeeseSystem for Simulation<N,
         .with::<Mut<FileWatcher>>();
 
     #[cfg(all(not(target_arch = "wasm32"), debug_assertions))]
-    const EVENT_HANDLERS: EventHandlers<Self> = event_handlers()
-        .with(Self::update)
-        .with(Self::after_update)
-        .with(Self::on_game_render)
-        .with(Self::on_display_game_render)
-        .with(Self::fixed_step)
-        .with(Self::on_collision_buffer_map)
-        .with(Self::on_filechange);
+    const EVENT_HANDLERS: EventHandlers<Self> =
+        Self::SHARED_EVENT_HANDLERS.with(Self::on_filechange);
     #[cfg(any(target_arch = "wasm32", not(debug_assertions)))]
-    const EVENT_HANDLERS: EventHandlers<Self> = event_handlers()
-        .with(Self::update)
-        .with(Self::after_update)
-        .with(Self::on_game_render)
-        .with(Self::on_display_game_render)
-        .with(Self::on_collision_buffer_map)
-        .with(Self::fixed_step);
+    const EVENT_HANDLERS: EventHandlers<Self> = Self::SHARED_EVENT_HANDLERS;
 
     fn new(mut ctx: GeeseContextHandle<Self>) -> Self {
         let graphics_sys = ctx.get::<GraphicsSystem>();
@@ -1201,10 +1264,14 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> GeeseSystem for Simulation<N,
         let queue = graphics_sys.queue();
 
         let params = shader_types::Params { tick: 0 };
+        let params_alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
+        let params_stride = (size_of::<shader_types::Params>() as u64).div_ceil(params_alignment)
+            * params_alignment;
         let params_bytes = [0u8; size_of::<shader_types::Params>()];
         let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Params buffer"),
-            size: params_bytes.len() as u64,
+            size: params_stride
+                * granular_core::events::timing::DEFAULT_FIXED_TICK_MAX_STEPS as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1462,10 +1529,16 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> GeeseSystem for Simulation<N,
                 wgpu::ShaderStages::COMPUTE,
                 wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(
+                        size_of::<shader_types::Params>() as u64
+                    ),
                 },
-                params_buffer.as_entire_binding(),
+                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &params_buffer,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(size_of::<shader_types::Params>() as u64),
+                }),
             )
             // desired_cells
             .add_binding_with_resource(
@@ -1615,56 +1688,66 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> GeeseSystem for Simulation<N,
             )
         };
 
-        Self {
-            ctx,
-            frame: 0,
-            stepper: FixedStepper::new(DEFAULT_SIM_TICKRATE, 8),
-            num_times_stepped: 0,
-            is_initialized: false,
-
-            display_scale: 3.5,
-
-            cells_cpu_buffer,
-            cells_dirty_indices: Vec::with_capacity((GRID_WIDTH * GRID_HEIGHT / 2) as usize),
+        let gpu_data = SimulationGpuResources {
             cpu_to_gpu_buffer,
-
-            user_definitions_shader: None,
-            user_cell_process_shader: None,
-            user_display_shader: None,
-
             simulation_passes: vec![],
             compute_pl_layout: None,
-            #[cfg(all(not(target_arch = "wasm32"), debug_assertions))]
-            shader_paths: vec![],
-
             sim_bgl_a_b,
             sim_bind_group1_a,
             sim_bind_group1_b,
             debug_bind_group,
             sim_bind_group2,
             user_bind_group: None,
+            params_buffer,
+            materials_ssbo,
+            rb_cells_buffer,
+            rbs_buffer,
+            collision_data_buffer,
+            collision_readback_buffer,
+        };
+
+        let shared = Arc::new(wasm_sync::RwLock::new(SharedSimAccess {
+            cells_cpu_buffer,
+            cells_dirty_indices: Vec::with_capacity((GRID_WIDTH * GRID_HEIGHT / 2) as usize),
+        }));
+
+        Self {
+            ctx,
+
+            num_times_stepped: 0,
+            is_initialized: false,
+            num_queued_steps: 0,
+
+            gpu_data,
+
+            display_scale: 3.5,
+
+            shared,
+
+            user_definitions_shader: None,
+            user_cell_process_shader: None,
+            user_display_shader: None,
+
+            #[cfg(all(not(target_arch = "wasm32"), debug_assertions))]
+            shader_paths: vec![],
 
             params,
             params_bytes,
-            params_buffer,
+            params_alignment,
+            params_stride,
 
             display_tex_handle,
             debug_tex_handle,
 
             material_names: HashMap::default(),
             materials: vec![],
-            materials_ssbo,
 
             physics: SimPhysics::new(50),
             rb_cells_cpu,
-            rb_cells_buffer,
             rb_cells_dirty_range: Range::default(),
             rbs,
-            rbs_buffer,
             rapier_rb_to_sim_rb: HashMap::default(),
             sim_rb_to_rapier_rb: HashMap::default(),
-            collision_data_buffer,
-            collision_readback_buffer,
             collision_readback_running: false,
             debugdraw_colliders: false,
         }

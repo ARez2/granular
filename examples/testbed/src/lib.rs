@@ -221,7 +221,9 @@ impl Game {
             DrawSpace::World,
         );
         drop(renderer);
+    }
 
+    fn on_collect_gpu_work(&mut self, event: &crate::graphics::events::CollectGpuWork) {
         if self.material_atlas_dirty {
             let mut atlas_encoder = self
                 .ctx
@@ -230,18 +232,17 @@ impl Game {
                 .create_command_encoder(&granular::wgpu::CommandEncoderDescriptor {
                     label: Some("Simulation atlas command encoder"),
                 });
-
             let asset_sys = self.ctx.get::<AssetSystem>();
             self.material_tex_atlas.rebuild_atlas(
                 |handle| asset_sys.get(handle).unwrap().texture(),
                 &mut atlas_encoder,
             );
             drop(asset_sys);
-            {
-                let mut graphics_sys = self.ctx.get_mut::<GraphicsSystem>();
-                let context = graphics_sys.render_context();
+
+            event.collector.push(|context| {
                 context.queue.submit(Some(atlas_encoder.finish()));
-            }
+            });
+
             self.material_atlas_dirty = false;
         }
     }
@@ -305,6 +306,7 @@ impl Game {
         .with(Self::init)
         .with(Self::on_physupdate)
         .with(Self::on_update)
+        .with(Self::on_collect_gpu_work)
         .with(Self::on_draw);
 
     const SHARED_DEPENDENCIES: Dependencies = dependencies()

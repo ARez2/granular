@@ -72,8 +72,8 @@ pub mod events {
 
         /// Ticks, which run in the frequency defined by the HZ generic
         pub struct FixedTick<const HZ: u64>;
-        pub const FIXED_TICKS: [u32; 6] = [5000, 2500, 1000, 60, 30, 15];
-        pub(crate) const DEFAULT_FIXED_TICK_MAX_STEPS: u32 = 8;
+        pub const FIXED_TICKS: [u32; 7] = [5000, 2500, 1000, 120, 60, 30, 15];
+        pub const DEFAULT_FIXED_TICK_MAX_STEPS: u32 = 8;
         pub struct PhysicsTick {
             pub delta: f32,
         }
@@ -85,6 +85,7 @@ pub mod events {
                     5000 => $ctx.flush().with(events::timing::FixedTick::<5000>),
                     2500 => $ctx.flush().with(events::timing::FixedTick::<2500>),
                     1000 => $ctx.flush().with(events::timing::FixedTick::<1000>),
+                    120 => $ctx.flush().with(events::timing::FixedTick::<120>),
                     60 => $ctx.flush().with(events::timing::FixedTick::<60>),
                     30 => $ctx.flush().with(events::timing::FixedTick::<30>),
                     15 => $ctx.flush().with(events::timing::FixedTick::<15>),

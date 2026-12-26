@@ -3081,6 +3081,7 @@ dependencies = [
  "rustc-hash",
  "strum",
  "tracy-client",
+ "wasm_sync",
  "web-time",
  "wgpu",
  "wgpu-profiler",
