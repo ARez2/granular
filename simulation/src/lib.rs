@@ -33,6 +33,7 @@ pub const GRID_WIDTH: u32 = 128;
 pub const GRID_HEIGHT: u32 = 128;
 // Each cell gets one bit inside these integers
 pub const NUM_COLLISION_INTEGERS: u32 = (GRID_WIDTH * GRID_HEIGHT).div_ceil(32);
+const MAX_NUM_QUEUED_SIMULATION_STEPS: u32 = 16;
 
 mod shader_types;
 mod sim_helpers;
@@ -155,6 +156,10 @@ struct SimulationGpuResources {
     /// The bindgroup that the user can provide for display etc.
     user_bind_group: Option<(wgpu::BindGroup, wgpu::BindGroupLayout)>,
 
+    /// This is a buffer with dynamic offset. Each time CollectGpuWork is handled,
+    /// we check how many simulation steps have been queued and generate a `Params`
+    /// struct for each of those upcoming steps. Then we encode all of those `Params`
+    /// into this buffer and each simulation step gets a different (dynamic!) offset
     params_buffer: wgpu::Buffer,
     /// The GPU memory containing the materials
     materials_ssbo: Buffer,
@@ -202,9 +207,8 @@ pub struct Simulation<N: MatName, M: MaterialStruct, C: CellStruct> {
     shader_paths: Vec<PathBuf>,
 
     params: shader_types::Params,
-    params_alignment: u64,
+    /// This is used for the dynamic-offset buffer. See SimulationGpuResources.params_buffer docs
     params_stride: u64,
-    params_bytes: [u8; size_of::<shader_types::Params>()],
 
     /// The handle to the texture which stores the color output of the simulation
     display_tex_handle: AssetHandle<TextureBundle>,
@@ -232,12 +236,12 @@ pub struct Simulation<N: MatName, M: MaterialStruct, C: CellStruct> {
     debugdraw_colliders: bool,
 }
 impl<N: MatName, M: MaterialStruct, C: CellStruct> Simulation<N, M, C> {
-    fn update(&mut self, _: &granular_core::events::timing::FixedTick<120>) {
+    fn update(&mut self, _: &granular_core::events::timing::FixedTick<5000>) {
         if !self.is_initialized {
             return;
         }
 
-        self.num_queued_steps += 1;
+        self.num_queued_steps = (self.num_queued_steps + 1).min(MAX_NUM_QUEUED_SIMULATION_STEPS);
 
         // if !self.collision_readback_running && self.num_times_stepped > 0 {
         //     context.encoder.copy_buffer_to_buffer(
@@ -309,9 +313,10 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> Simulation<N, M, C> {
 
         // this is the size that the dynamic-offset params buffer needs to have this time
         // (since that varies based on self.num_queued_steps)
-        let params_buffer_size = self.params_stride as usize * self.num_queued_steps as usize;
         // the buffer data for all the params of each queued update step
-        let mut params_buffer_bytes = vec![0u8; params_buffer_size];
+        assert!(self.num_queued_steps <= MAX_NUM_QUEUED_SIMULATION_STEPS);
+        let params_buffer_size = self.params_stride as usize * self.num_queued_steps as usize;
+        let mut params_buffer_bytes = vec![0; params_buffer_size];
         // buffer data for 1x Params (gets reused and then written into params_buffer_bytes in the loop)
         let mut one_params_bytes: [u8; size_of::<shader_types::Params>()] =
             [0; size_of::<shader_types::Params>()];
@@ -1267,11 +1272,9 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> GeeseSystem for Simulation<N,
         let params_alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
         let params_stride = (size_of::<shader_types::Params>() as u64).div_ceil(params_alignment)
             * params_alignment;
-        let params_bytes = [0u8; size_of::<shader_types::Params>()];
         let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Params buffer"),
-            size: params_stride
-                * granular_core::events::timing::DEFAULT_FIXED_TICK_MAX_STEPS as u64,
+            size: params_stride as u64 * MAX_NUM_QUEUED_SIMULATION_STEPS as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1732,8 +1735,6 @@ impl<N: MatName, M: MaterialStruct, C: CellStruct> GeeseSystem for Simulation<N,
             shader_paths: vec![],
 
             params,
-            params_bytes,
-            params_alignment,
             params_stride,
 
             display_tex_handle,
