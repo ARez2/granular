@@ -236,7 +236,7 @@ pub struct Simulation<N: MatName, M: MaterialStruct, C: CellStruct> {
     debugdraw_colliders: bool,
 }
 impl<N: MatName, M: MaterialStruct, C: CellStruct> Simulation<N, M, C> {
-    fn update(&mut self, _: &granular_core::events::timing::FixedTick<5000>) {
+    fn update(&mut self, _: &granular_core::events::timing::FixedTick<60>) {
         if !self.is_initialized {
             return;
         }
